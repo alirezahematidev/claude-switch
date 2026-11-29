@@ -118,6 +118,20 @@ On its own first (the app not installed, or quit, on a Mac with no
       sidebar shows the same conversation, answering as A (`/status`,
       `/usage`). With a Claude Switch terminal open, it asks before reloading.
 - [ ] Decline that reload: the status bar turns yellow; clicking it reloads.
+- [ ] Several Claude tabs in one editor group, each with a conversation as A,
+      then **Developer: Reload Window**: only the visible tab starts. Switch
+      to B without clicking the others: the visible tab closes and reopens
+      as B; the others stay where they are, and *Claude Switch* output lists
+      the conversations it copied. Click one: it shows its history and
+      answers as B (`/status`).
+- [ ] Switch back to A, then to B again (and back once more) after chatting in
+      one of them each time: no *continued this conversation separately*
+      message appears, and the messages written in the other account come
+      along.
+- [ ] With the Claude Code record unreadable (e.g. a window whose workspace
+      state cannot be read) and an unclicked restored tab: the switch asks
+      *N Claude tabs haven't started since the window opened…* and does
+      nothing on Cancel.
 - [ ] A signed-out account in the picker starts its sign-in, then switches.
 - [ ] **New Claude Terminal** on A runs Claude Code as A in the workspace
       folder; typing, resizing and closing work; closing stops it. After a

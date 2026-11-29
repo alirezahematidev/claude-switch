@@ -54,6 +54,7 @@ const ERROR_KINDS: readonly ErrorKind[] = [
   "notFound",
   "conflict",
   "io",
+  "duplicateEmail",
 ];
 
 /** An error returned by the backend, with a stable category. */

@@ -86,14 +86,27 @@ them:
 
 | Copied | From → to |
 | --- | --- |
-| Transcript | `projects/<folder>/<id>.jsonl` (replaced only if the existing copy is a byte prefix of the source) |
+| Transcript | `projects/<folder>/<id>.jsonl` (replaced only if the existing copy's conversation entries are the first entries of the source's; see below) |
 | Subagent and tool output | `projects/<folder>/<id>/` (missing or newer files) |
 | `/rewind` checkpoints | `file-history/<id>/` (missing or newer files) |
+
+A transcript is a list of JSON lines. Those with a top-level `uuid` are the
+conversation's entries; the others (`cost-state`, `last-prompt`, `mode`, …) are
+metadata Claude Code appends when a process starts or exits. Two copies of one
+conversation therefore differ in their metadata tails as soon as both
+processes have run, without either having continued it, so only the entries
+are compared (their `uuid`s, in order): the same entries leave the target as
+it is, a target with the first entries of the source is replaced, and a
+different `uuid` at the same place, or more entries in the target, is a
+conflict. A switch copies while the old process is still running, and again
+once it has exited, so entries it wrote in between (and nothing else) are
+carried over. Nothing but the `uuid` of a line is read.
 
 Long folder names (over 200 characters) end in a hash Claude Switch does not
 reproduce; the folder is found by its prefix when that is unambiguous, and the
 target uses the same name. The source can be any account or `~/.claude`, which
-is only read. The target must be a signed-in account.
+is only read. The target must be a signed-in account, or `~/.claude` (the
+default account) while it is signed in.
 
 **VS Code family.** Documented (code.claude.com/docs/en/vs-code): the
 `environmentVariables` extension setting sets variables for the Claude
@@ -112,17 +125,75 @@ Also checked in 2.1.310's code and logs: when the setting's
 (the new email shows) but leaves running processes alone, the Claude sidebar
 included; the sidebar is a webview view kept alive while hidden, so it cannot
 be closed; the link only reveals a session the sidebar holds, with its old
-process; and after a window reload, restored tabs and the sidebar resume
-their session (`resume: <id>`) with the setting's folder. Each process is a
+process; and after a window reload, the sidebar and the *visible* tab of each
+editor group resume their session (`resume: <id>`) with the setting's folder
+(see *Tabs that have not started*, below). Each process is a
 child of the window's extension host and is listed in
 `<CLAUDE_CONFIG_DIR>/sessions/<pid>.json` with `sessionId` and `cwd`. Claude
 Switch writes only that one entry, keeps a backup, and shows the state in
-Settings → Editors. The Claude Switch VS Code extension uses the same setting
-(through VS Code's configuration API, which refuses to write it unless the
-Claude Code extension is installed) and the same link, sent from the window
-itself. It refuses to override a `CLAUDE_CONFIG_DIR` the user set
-there when merely opening a folder; the handoff dialog states that it will
+Settings → Editors. The app still does this; the Claude Switch VS Code
+extension does not write the setting (see below), but adopts the entry the
+app leaves there. The app refuses to override a `CLAUDE_CONFIG_DIR` the user
+set there when merely opening a folder; the handoff dialog states that it will
 replace it.
+
+**Tabs that have not started.** After a window reload VS Code revives only
+the visible tab of each editor group (and the sidebar): the other Claude tabs
+are restored without a `claude` process, so they have no entry in `sessions/`
+and are not among the *open* conversations, until they are clicked. They then
+start a process with the environment of that moment. Observed in the Claude
+Code extension's logs (2.1.332). The extension keeps its own record of its
+tabs, `panelTabSessions`, in VS Code's workspace state: the JSON value of the key
+`Anthropic.claude-code` in the table `ItemTable` of
+`<user data>/User/workspaceStorage/<workspace hash>/state.vscdb`, a list of
+`{sessionId, title, fullEditor}`, one per live tab and per tab that has not
+started (the extension matches its tabs to that record by title, since a tab
+exposes nothing else). The record is private to Claude Code and VS Code writes
+it on its own schedule, so it can lag a little behind. The extension reads
+that one value read-only through the helper (`tabSessions {stateDb}`: the
+database next to its own `context.storageUri`), uses it only to copy those
+conversations to the new account and never writes it. A tab that has not
+started is left open on a switch: its conversation is copied, and it starts
+with the new account when it is clicked, since the window's
+`process.env.CLAUDE_CONFIG_DIR` already points there. Only tabs with a process
+close and reopen. When a tab's conversation cannot be told (the record cannot
+be read, or knows fewer tabs than there are), the switch asks before closing
+anything.
+
+**Per window, without the setting.** The setting applies
+to every window and, being `"scope": "machine"`, cannot be set per workspace.
+The same code builds a process's environment as `{...process.env}` of the
+extension host first and the setting second, at spawn time. Every window has
+its own extension host, shared by all its extensions, so an extension can give
+its window an account by setting `process.env.CLAUDE_CONFIG_DIR` (or deleting
+it) there, provided the setting has no `CLAUDE_CONFIG_DIR` entry, which would
+win. The extension does exactly that, from the account the project's
+`.claude/settings.local.json` / `settings.json` names
+(`env.CLAUDE_SWITCH_ACCOUNT`), else the global selection
+(`~/.claude-switch/editor-selection.json`), else the window's launch
+environment; it also sets the variable for the window's new terminals through
+`environmentVariableCollection`. Claude Code itself ignores
+`env.CLAUDE_CONFIG_DIR` in a project's `.claude/settings*.json` for
+authentication, so it cannot choose an account per project; the extra key
+lives in `env` only so those files stay valid for its settings schema.
+Claude Code 2.1.332 activates on `onStartupFinished` and
+`onWebviewPanel:claudeVSCodePanel` and its views are `claudeVSCodeSidebar` /
+`claudeVSCodeSidebarSecondary`; the extension activates on the same events
+so it can set the account before a process starts, and a process that still
+started earlier with another account is detected (`open`) and offered a move
+or a window reload. The helper is spawned without the variable.
+
+**The default account.** `claude` with `CLAUDE_CONFIG_DIR` *absent* is
+`~/.claude` + `~/.claude.json` + the un-suffixed Keychain item. Checked with
+2.1.332 (`claude auth status --json`, read only): absent → the root login;
+`CLAUDE_CONFIG_DIR=$HOME/.claude` → `loggedIn: false`; `CLAUDE_CONFIG_DIR=`
+(empty) → still the root Keychain login, but `configDirectory: ""` and
+`projectsDirectory: "projects"`, i.e. files relative to the current folder.
+So the default account is selected by deleting the variable, never by setting
+it to `~/.claude` or to an empty value. Its sign-in and terminals run
+`env -u CLAUDE_CONFIG_DIR claude …` in a VS Code terminal. The editor bridge's
+`continue` takes `default` for `~/.claude` as source or target (the target must
+be signed in).
 
 ## Isolation by sign-in method
 

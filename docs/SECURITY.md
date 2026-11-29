@@ -7,9 +7,9 @@
 | Each account's Claude login | Used by the wrong account; leaked | Claude Code keeps logins in the Keychain per profile; Claude Switch never reads them |
 | Profile folders | Shared between accounts, redirected, deleted by mistake | UUID-derived paths, exact-path verification, symlink and ownership checks |
 | Project folders | Modified or deleted | Never written; removing a project only deletes the database row |
-| Conversations | Copied to the wrong place, overwritten, leaked | Copied only on request between verified profiles; never parsed, logged or stored; a diverged copy is never replaced |
+| Conversations | Copied to the wrong place, overwritten, leaked | Copied only on request between verified profiles; copied byte for byte, only the `uuid` of each line read to compare copies, never logged or stored; a diverged copy is never replaced |
 | Editor user settings | Corrupted or silently changed | One entry, on request; JSONC edited in place, backup first, atomic replace, re-read check |
-| Extension socket | Used by another user or to run arbitrary actions | 0600 socket in the 0700 managed folder, peer uid must match, six fixed methods, input limits; no method runs a program |
+| Extension socket | Used by another user or to run arbitrary actions | 0600 socket in the 0700 managed folder, peer uid must match, seven fixed methods, input limits; no method runs a program |
 | Extension helper | Driven by something other than its own window, or used to run arbitrary actions | Started by the extension as its child, spoken to only over its own stdin/stdout (no socket, no network); the app's command set with the same validation; no generic exec or file methods |
 | The user's machine | Arbitrary command execution from the UI | No generic exec or file APIs; fixed argv; capability allowlist |
 | Logs and diagnostics | Leaking secrets or personal data | Nothing sensitive is logged; mandatory redaction as a second layer |
@@ -47,11 +47,11 @@ environment the app was launched with.
 4. **Editor extension → Rust.** The socket (`editor_bridge.rs`) accepts
    only the current user (file mode and `getpeereid`), one request of at most
    64 KB per connection, and only `status`, `accounts`, `conversations`,
-   `open`, `continue` and `show`. Unknown parameters are rejected. A directory must be
+   `open`, `tabSessions`, `continue` and `show`. Unknown parameters are rejected. A directory must be
    absolute, existing and outside Claude Switch's folders; it is canonicalized
    and only selects which conversation folder to read. `continue` is the same
-   copy as the in-app handoff (signed-in target, verified profiles, prefix
-   rule). `show` takes only an account UUID. A stale socket is replaced only if
+   copy as the in-app handoff (signed-in target, verified profiles, entry
+   prefix rule). `show` takes only an account UUID. A stale socket is replaced only if
    it is a socket nobody answers on; anything else at that path is left alone.
    Other same-user processes can use the socket too, but they could already
    read and write these files directly.
@@ -122,8 +122,14 @@ data) also returns editors set to it to per-window accounts.
   written: directories 0700, files 0600, via a temporary file and a rename.
   Symlinks are never followed or created, and a symlinked target folder is
   refused.
-- An existing transcript in the target is replaced only when it is a byte
-  prefix of the source (an earlier state of the same conversation).
+- An existing transcript in the target is replaced only when its conversation
+  entries (the lines with a top-level `uuid`) are the first entries of the
+  source's (an earlier state of the same conversation); metadata lines Claude
+  Code appends on exit are not compared. Nothing else in a line is read.
+- `tabSessions` opens a VS Code `state.vscdb` (file name checked, a real file
+  of the current user, never a link) read-only, reads the one value Claude
+  Code keeps its tab record in, and returns only conversation IDs and tab
+  titles. Nothing is written to it.
 - The usage-limit detector keeps only a boolean per session in memory.
 - Editor settings: only the `CLAUDE_CONFIG_DIR` entry of
   `claudeCode.environmentVariables` in the editor's user `settings.json` is

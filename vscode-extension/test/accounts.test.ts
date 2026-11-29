@@ -5,9 +5,15 @@ import {
   claudeLink,
   configDirFromSetting,
   configDirInUse,
+  defaultClaudeLaunch,
   formatAgo,
   isClaudeSwitchProfile,
+  isDuplicateStatus,
   mergeConversations,
+  parseAccounts,
+  planSettingMigration,
+  profileDir,
+  sameConfigDir,
   withConfigDir,
 } from "../src/accounts";
 import type { BridgeAccount } from "../src/bindings/BridgeAccount";
@@ -130,5 +136,110 @@ describe("Claude Switch profile folders", () => {
     expect(isClaudeSwitchProfile(`/Users/me/.claude-switch/profiles/${id}/x`, home)).toBe(false);
     expect(isClaudeSwitchProfile(`/Users/other/.claude-switch/profiles/${id}`, home)).toBe(false);
     expect(isClaudeSwitchProfile("/Users/me/.claude", home)).toBe(false);
+  });
+});
+
+describe("an account left in the Claude Code setting", () => {
+  const home = "/Users/me";
+  const id = "0b7d4c1e-9a55-4f0e-8a51-2d3c4b5a6f70";
+  const profile = `${home}/.claude-switch/profiles/${id}`;
+  const proxy = { name: "HTTPS_PROXY", value: "http://proxy" };
+
+  it("is adopted and removed, keeping the other entries", () => {
+    const setting = [proxy, { name: "CLAUDE_CONFIG_DIR", value: profile }];
+    expect(planSettingMigration(setting, undefined, home)).toEqual({
+      adopt: id,
+      next: [proxy],
+      custom: undefined,
+    });
+    expect(planSettingMigration([{ name: "CLAUDE_CONFIG_DIR", value: profile }], [], home)).toEqual(
+      {
+        adopt: id,
+        next: undefined,
+        custom: undefined,
+      },
+    );
+    expect(planSettingMigration({ CLAUDE_CONFIG_DIR: `${profile}/`, X: "1" }, [], home)).toEqual({
+      adopt: id,
+      next: { X: "1" },
+      custom: undefined,
+    });
+  });
+
+  it("maps a folder to its account", () => {
+    const other = { ...work, id: "renamed", configDir: "/Volumes/profiles/x" };
+    expect(
+      planSettingMigration(
+        [{ name: "CLAUDE_CONFIG_DIR", value: "/Volumes/profiles/x" }],
+        [other],
+        home,
+      ),
+    ).toMatchObject({ adopt: "renamed" });
+  });
+
+  it("maps ~/.claude to the default account", () => {
+    expect(
+      planSettingMigration([{ name: "CLAUDE_CONFIG_DIR", value: `${home}/.claude` }], [], home),
+    ).toMatchObject({ adopt: "default", next: undefined });
+  });
+
+  it("leaves a folder the user chose alone", () => {
+    const setting = [proxy, { name: "CLAUDE_CONFIG_DIR", value: "/Volumes/mine" }];
+    expect(planSettingMigration(setting, [], home)).toEqual({
+      adopt: undefined,
+      next: setting,
+      custom: "/Volumes/mine",
+    });
+  });
+
+  it("has nothing to do without an entry, or with one Claude Code ignores", () => {
+    expect(planSettingMigration(undefined, [], home)).toBeUndefined();
+    expect(planSettingMigration([proxy], [], home)).toBeUndefined();
+    expect(
+      planSettingMigration([{ name: "CLAUDE_CONFIG_DIR", value: "relative/path" }], [], home),
+    ).toBeUndefined();
+  });
+});
+
+describe("the default account", () => {
+  it("runs Claude Code without CLAUDE_CONFIG_DIR", () => {
+    expect(defaultClaudeLaunch("/Users/me/.local/bin/claude", ["auth", "login"])).toEqual({
+      shellPath: "/usr/bin/env",
+      shellArgs: ["-u", "CLAUDE_CONFIG_DIR", "/Users/me/.local/bin/claude", "auth", "login"],
+    });
+    expect(defaultClaudeLaunch("/claude").shellArgs).toEqual([
+      "-u",
+      "CLAUDE_CONFIG_DIR",
+      "/claude",
+    ]);
+  });
+
+  it("compares folders where none means the default account", () => {
+    expect(sameConfigDir(undefined, undefined)).toBe(true);
+    expect(sameConfigDir(undefined, "/a")).toBe(false);
+    expect(sameConfigDir("/a", undefined)).toBe(false);
+    expect(sameConfigDir("/a/", "/a")).toBe(true);
+  });
+});
+
+describe("accounts", () => {
+  it("know a duplicate by its status", () => {
+    expect(isDuplicateStatus("duplicate")).toBe(true);
+    expect(isDuplicateStatus("Duplicate account")).toBe(true);
+    expect(isDuplicateStatus("Signed in")).toBe(false);
+  });
+
+  it("have their profile in the managed folder", () => {
+    expect(profileDir("abc", "/Users/me")).toBe("/Users/me/.claude-switch/profiles/abc");
+  });
+
+  it("are read back from what was saved, or not at all", () => {
+    expect(parseAccounts(JSON.parse(JSON.stringify([work])))).toEqual([work]);
+    expect(parseAccounts([{ ...work, detail: null }])).toEqual([{ ...work, detail: null }]);
+    expect(parseAccounts(undefined)).toBeUndefined();
+    expect(parseAccounts({})).toBeUndefined();
+    expect(parseAccounts([{ ...work, signedIn: "yes" }])).toBeUndefined();
+    expect(parseAccounts([{ id: "x" }])).toBeUndefined();
+    expect(parseAccounts([])).toEqual([]);
   });
 });

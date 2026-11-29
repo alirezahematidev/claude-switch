@@ -1,13 +1,14 @@
 /**
- * Which account the Claude Code extension uses, and how to change it.
+ * Which account the Claude Code extension uses, and how to read it.
  *
  * The Claude Code extension starts Claude Code with the editor window's
  * environment plus its `claudeCode.environmentVariables` setting; an entry
  * named `CLAUDE_CONFIG_DIR` with an absolute path there wins (documented). The
  * setting is machine-scoped, so VS Code keeps it in user settings and it
- * applies to new Claude tabs in every window. Without it, a window uses the
- * `CLAUDE_CONFIG_DIR` it was opened with (Claude Switch's "Open in VS Code"),
- * or Claude Code's default `~/.claude`.
+ * applies to every window, which is why Claude Switch no longer writes it:
+ * it sets `CLAUDE_CONFIG_DIR` in the window's own extension host instead (see
+ * `window-account.ts`) and only reads the setting to adopt an entry an older
+ * version or the desktop app left there.
  */
 import * as os from "node:os";
 import * as path from "node:path";
@@ -22,8 +23,22 @@ export interface EnvEntry {
   value: string;
 }
 
-/** Where the account in use comes from. */
-export type AccountSource = "settings" | "window" | "default";
+/**
+ * The built-in account for Claude Code's own default login: `claude` with no
+ * `CLAUDE_CONFIG_DIR` (`~/.claude`, `~/.claude.json` and the un-suffixed
+ * Keychain item). Setting `CLAUDE_CONFIG_DIR=~/.claude` is not the same.
+ */
+export const DEFAULT_ID = "default";
+export const DEFAULT_NAME = "Default (~/.claude)";
+
+/**
+ * Where the account in use comes from: the project's Claude settings
+ * (`project`), the selection every window follows (`global`), a
+ * `CLAUDE_CONFIG_DIR` entry left in `claudeCode.environmentVariables` that
+ * Claude Switch does not manage (`settings`), the environment the window was
+ * opened with (`window`), or none of those (`default`).
+ */
+export type AccountSource = "project" | "global" | "settings" | "window" | "default";
 
 export interface InUse {
   /** The profile folder, or `undefined` for Claude Code's default. */
@@ -97,6 +112,16 @@ export function sameDir(a: string, b: string): boolean {
   return path.resolve(a) === path.resolve(b);
 }
 
+/** Two `CLAUDE_CONFIG_DIR` values, where `undefined` is the default account. */
+export function sameConfigDir(a: string | undefined, b: string | undefined): boolean {
+  return a === undefined || b === undefined ? a === b : sameDir(a, b);
+}
+
+/** True for the status of an account that repeats another account's email. */
+export function isDuplicateStatus(status: string): boolean {
+  return /duplicate/i.test(status);
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
@@ -116,6 +141,97 @@ export function accountFor(
   dir: string | undefined,
 ): BridgeAccount | undefined {
   return dir === undefined ? undefined : accounts.find((a) => sameDir(a.configDir, dir));
+}
+
+/**
+ * How to run `claude` (with `args`) as the default account: `env -u
+ * CLAUDE_CONFIG_DIR <claude> …`, which holds even when the window sets
+ * `CLAUDE_CONFIG_DIR` for the account it uses. A terminal's own `env` option
+ * would be set again by the variable collection of this window.
+ */
+export function defaultClaudeLaunch(
+  claude: string,
+  args: readonly string[] = [],
+): { shellPath: string; shellArgs: string[] } {
+  return { shellPath: "/usr/bin/env", shellArgs: ["-u", CONFIG_DIR, claude, ...args] };
+}
+
+/** `~/.claude-switch/profiles/<id>`: where an account's profile lives. */
+export function profileDir(id: string, home = os.homedir()): string {
+  return path.join(home, ".claude-switch", "profiles", id);
+}
+
+export function isProfileId(id: string): boolean {
+  return UUID.test(id);
+}
+
+/** What to do about a `CLAUDE_CONFIG_DIR` entry in the Claude Code setting. */
+export interface SettingMigration {
+  /**
+   * The selection the entry stands for (an account id, or `DEFAULT_ID`);
+   * `undefined` when the entry is a folder Claude Switch does not manage.
+   */
+  adopt: string | undefined;
+  /** The setting without the entry; `undefined` means "remove the setting". */
+  next: unknown;
+  /** The folder, when the entry is one the user set and is left in place. */
+  custom: string | undefined;
+}
+
+/**
+ * Older versions, and the desktop app, select an account by writing
+ * `CLAUDE_CONFIG_DIR` into the machine-scoped Claude Code setting, which wins
+ * over every window's own environment. Claude Switch now keeps the selection
+ * in its own file and sets the variable per window, so such an entry is
+ * adopted as the selection and removed. A Claude Switch profile maps to its
+ * account, `~/.claude` to the default account, and any other folder is the
+ * user's own choice and stays. `undefined` when there is no entry.
+ */
+export function planSettingMigration(
+  value: unknown,
+  accounts: readonly BridgeAccount[] | undefined,
+  home = os.homedir(),
+): SettingMigration | undefined {
+  const dir = configDirFromSetting(value);
+  if (dir === undefined) return undefined;
+  const known = accounts && accountFor(accounts, dir);
+  let adopt: string | undefined;
+  if (known) adopt = known.id;
+  else if (isClaudeSwitchProfile(dir, home)) adopt = path.basename(path.resolve(dir));
+  else if (sameDir(dir, path.join(home, ".claude"))) adopt = DEFAULT_ID;
+  if (adopt === undefined) return { adopt, next: value, custom: dir };
+  return { adopt, next: withConfigDir(value, undefined), custom: undefined };
+}
+
+/** Accounts as `parseAccounts` reads them back; `undefined` when they do not fit. */
+export function parseAccounts(value: unknown): BridgeAccount[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const items: unknown[] = value;
+  const accounts: BridgeAccount[] = [];
+  for (const item of items) {
+    if (
+      !isRecord(item) ||
+      typeof item.id !== "string" ||
+      typeof item.name !== "string" ||
+      typeof item.color !== "string" ||
+      typeof item.configDir !== "string" ||
+      typeof item.signedIn !== "boolean" ||
+      typeof item.status !== "string" ||
+      !(item.detail === null || typeof item.detail === "string")
+    ) {
+      return undefined;
+    }
+    accounts.push({
+      id: item.id,
+      name: item.name,
+      color: item.color,
+      detail: item.detail,
+      configDir: item.configDir,
+      signedIn: item.signedIn,
+      status: item.status,
+    });
+  }
+  return accounts;
 }
 
 /** Theme colors closest to Claude Switch's account colors. */

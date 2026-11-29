@@ -193,9 +193,14 @@ Then:
   activity bar.
 - Click the account in the **status bar** (or the button next to Claude
   Code's in the title bar, or an account in the view) and pick another. Claude
-  Code uses it from then on, in every window. A conversation open in a Claude
-  tab is copied to the new account and reopens there with its full history;
-  in Claude's sidebar, the window reloads to do the same.
+  Code uses it from then on, in every window without an account of its own. A
+  conversation open in a Claude tab is copied to the new account and reopens
+  there with its full history; in Claude's sidebar, the window reloads to do
+  the same.
+- **Default (~/.claude)** is Claude Code's own login and is listed first.
+  **Use Account for This Project…** saves an account for one project in its
+  `.claude/settings.local.json` (`env.CLAUDE_SWITCH_ACCOUNT`); see the
+  [extension's README](vscode-extension/README.md).
 - If something still runs with the old account, the status bar turns yellow;
   click it to move it over.
 - **New Claude Terminal** on an account runs Claude Code with it in a

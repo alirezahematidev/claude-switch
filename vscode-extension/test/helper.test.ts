@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it } from "vitest";
 
-import { Helper, HelperError, type HelperProcess } from "../src/helper";
+import { Helper, HelperError, helperEnv, type HelperProcess } from "../src/helper";
 
 /** A helper process that answers through `reply` and records what it got. */
 class FakeProcess extends EventEmitter implements HelperProcess {
@@ -73,6 +73,7 @@ describe("Helper", () => {
     void helper.startSession({ accountId: "a", kind: "claude", cols: 80, rows: 24 });
     void helper.submitLoginCode("s", "code#state");
     void helper.openConversations(42);
+    void helper.tabSessions("/storage/abc/state.vscdb");
     void helper.handOver("/site", "c", null, "b");
     expect(procs[0]?.received.map(({ method, params }) => ({ method, params }))).toEqual([
       {
@@ -81,11 +82,35 @@ describe("Helper", () => {
       },
       { method: "submitLoginCode", params: { sessionId: "s", code: "code#state" } },
       { method: "open", params: { parentPid: 42 } },
+      { method: "tabSessions", params: { stateDb: "/storage/abc/state.vscdb" } },
       {
         method: "continue",
         params: { directory: "/site", sessionId: "c", fromAccountId: null, toAccountId: "b" },
       },
     ]);
+  });
+
+  it("asks for the default account's login", () => {
+    const { helper, procs } = setup();
+    void helper.rootAccount();
+    expect(procs[0]?.received).toEqual([{ id: 1, method: "rootAccount", params: {} }]);
+  });
+
+  it("keeps CLAUDE_CONFIG_DIR, which this window sets for its account, from the helper", () => {
+    expect(
+      helperEnv({ PATH: "/bin", CLAUDE_CONFIG_DIR: "/x", HOME: "/Users/me", GONE: undefined }),
+    ).toEqual({ PATH: "/bin", HOME: "/Users/me" });
+  });
+
+  it("turns the duplicate-email error into a HelperError with its own kind", async () => {
+    const { helper, procs } = setup();
+    const call = helper.createAccount({ name: "x@y.example", color: "blue" });
+    procs[0]?.reply(1, {
+      error: { kind: "duplicateEmail", message: "x@y.example is already added as “Work”." },
+    });
+    await expect(call).rejects.toEqual(
+      new HelperError("duplicateEmail", "x@y.example is already added as “Work”."),
+    );
   });
 
   it("turns error replies into HelperErrors with the app's kinds", async () => {

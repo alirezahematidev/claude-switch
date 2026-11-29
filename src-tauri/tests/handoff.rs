@@ -12,7 +12,9 @@ use claude_switch_lib::error::ErrorKind;
 use support::*;
 
 const CONVERSATION: &str = "5b1f8a5e-3a0c-4c55-9a43-0f3f2b6a9d10";
-const TRANSCRIPT: &str = "{\"type\":\"user\"}\n{\"type\":\"assistant\"}\n";
+/// Two conversation entries (lines with a `uuid`), like Claude Code writes.
+const TRANSCRIPT: &str =
+    "{\"type\":\"user\",\"uuid\":\"u1\"}\n{\"type\":\"assistant\",\"uuid\":\"u2\"}\n";
 
 fn input(
     project_id: &str,
@@ -108,8 +110,28 @@ fn going_back_updates_the_earlier_copy() {
         .unwrap();
     app.core.stop_all_sessions();
 
+    // Each side's process appended its own metadata on exit and on start:
+    // that is not a continuation, and nothing is replaced.
+    fs::write(
+        &in_a,
+        format!("{TRANSCRIPT}{{\"type\":\"mode\",\"mode\":\"a\"}}\n"),
+    )
+    .unwrap();
+    write_transcript(
+        &app.profile_dir(&b),
+        &dir,
+        CONVERSATION,
+        &format!("{TRANSCRIPT}{{\"type\":\"mode\",\"mode\":\"b\"}}\n"),
+    );
+    let same = app
+        .core
+        .continue_conversation(input(&project.id, Some(&b), &a, None))
+        .unwrap();
+    assert!(!same.copied);
+    app.core.stop_all_sessions();
+
     // B continued the conversation; hand it back to A.
-    let longer = format!("{TRANSCRIPT}{{\"type\":\"user\",\"more\":1}}\n");
+    let longer = format!("{TRANSCRIPT}{{\"type\":\"user\",\"uuid\":\"u3\"}}\n");
     write_transcript(&app.profile_dir(&b), &dir, CONVERSATION, &longer);
     let result = app
         .core
@@ -122,7 +144,11 @@ fn going_back_updates_the_earlier_copy() {
     app.core.stop_all_sessions();
 
     // A diverged copy is never replaced.
-    fs::write(&in_a, format!("{TRANSCRIPT}{{\"other\":true}}\n")).unwrap();
+    fs::write(
+        &in_a,
+        format!("{TRANSCRIPT}{{\"type\":\"user\",\"uuid\":\"other\"}}\n"),
+    )
+    .unwrap();
     let err = app
         .core
         .continue_conversation(input(&project.id, Some(&b), &a, None))

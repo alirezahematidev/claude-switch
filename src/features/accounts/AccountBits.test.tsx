@@ -14,6 +14,7 @@ const cases: [AuthStatus, string][] = [
   ["unknown", "Status unknown"],
   ["failed", "Sign-in failed"],
   ["unsupported_isolation", "Limited isolation"],
+  ["duplicate", "Duplicate account"],
 ];
 
 describe("auth status presentation", () => {

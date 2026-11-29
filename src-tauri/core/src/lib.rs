@@ -6,11 +6,13 @@
 //! * `pty`, `cli`, `env`, `paths` – process, CLI, environment and filesystem
 //!   services
 
+pub mod claude_tabs;
 pub mod cli;
 pub mod clock;
 pub mod core;
 pub mod db;
 pub mod domain;
+pub mod duplicates;
 pub mod editor_bridge;
 pub mod editor_settings;
 pub mod editors;

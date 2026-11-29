@@ -505,6 +505,7 @@ dependencies = [
  "claude-switch-core",
  "libc",
  "log",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",

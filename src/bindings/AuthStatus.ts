@@ -3,4 +3,4 @@
 /**
  * Last observed authentication state of an account.
  */
-export type AuthStatus = "not_configured" | "auth_required" | "authenticated" | "unknown" | "failed" | "unsupported_isolation";
+export type AuthStatus = "not_configured" | "auth_required" | "authenticated" | "unknown" | "failed" | "unsupported_isolation" | "duplicate";

@@ -1,7 +1,8 @@
 //! Local socket for the Claude Switch editor extension.
 //!
 //! The VS Code–family extension uses it to list accounts, to find the
-//! conversations its window's Claude Code processes have open, and to hand a
+//! conversations its window's Claude Code processes have open (and the ones
+//! Claude Code remembers for tabs that have not started), and to hand a
 //! conversation to another account; the extension then chooses the account
 //! in the editor's settings and reopens the conversation itself.
 //!
@@ -12,7 +13,9 @@
 //!   `{"id": 1, "method": "accounts", "params": {}}` →
 //!   `{"id": 1, "result": …}` or `{"id": 1, "error": {"kind", "message"}}`.
 //! * Only the methods below exist. Nothing runs a program, and the only
-//!   write is the conversation copy into a signed-in account's profile.
+//!   write is the conversation copy into a signed-in account's profile. The
+//!   one other file read is an editor's `state.vscdb`, open read-only for a
+//!   single value (`tabSessions`).
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,13 +30,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use ts_rs::TS;
 
+use crate::claude_tabs;
 use crate::clock;
 use crate::core::AppCore;
 use crate::domain::{parse_id, Account, AuthStatus};
 use crate::error::{AppError, AppResult};
 use crate::transcripts::CopyOutcome;
 
-/// Bumped when a method changes incompatibly.
+/// Bumped when a method changes incompatibly. Adding `"default"` (the root
+/// account, `~/.claude`) as an account ID of `continue` is compatible.
 pub const PROTOCOL: u32 = 1;
 const MAX_REQUEST: u64 = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -93,6 +98,18 @@ pub struct BridgeOpenConversation {
     pub directory: String,
 }
 
+/// A conversation Claude Code remembers for one of its editor tabs. A tab that
+/// has not been shown since the window opened has no process, so it is not
+/// among the open conversations.
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../vscode-extension/src/bindings/")]
+pub struct BridgeTabSession {
+    pub session_id: String,
+    /// The tab's title. Not unique.
+    pub title: String,
+}
+
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "../../vscode-extension/src/bindings/")]
@@ -112,6 +129,13 @@ struct DirectoryParams {
 struct OpenParams {
     /// The editor window's extension host.
     parent_pid: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TabSessionsParams {
+    /// The window's workspace state, `<workspaceStorage>/<hash>/state.vscdb`.
+    state_db: String,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +163,7 @@ fn status_label(status: AuthStatus) -> &'static str {
         AuthStatus::Unknown => "Status unknown",
         AuthStatus::Failed => "Sign-in failed",
         AuthStatus::UnsupportedIsolation => "Limited isolation",
+        AuthStatus::Duplicate => "Duplicate account",
     }
 }
 
@@ -327,6 +352,17 @@ fn dispatch(
                     session_id: c.session_id.hyphenated().to_string(),
                     account_id,
                     directory: c.cwd.to_string_lossy().into_owned(),
+                })
+                .collect();
+            serde_json::to_value(list)
+        }
+        "tabSessions" => {
+            let p: TabSessionsParams = params(params_value)?;
+            let list: Vec<BridgeTabSession> = claude_tabs::remembered_tabs(Path::new(&p.state_db))?
+                .into_iter()
+                .map(|t| BridgeTabSession {
+                    session_id: t.session_id.hyphenated().to_string(),
+                    title: t.title,
                 })
                 .collect();
             serde_json::to_value(list)

@@ -36,7 +36,14 @@ use serde_json::{json, Value};
 const PROTOCOL: u32 = 1;
 const LOG_FILE: &str = "claude-switch-helper.log";
 /// Methods answered by the editor bridge, shared with the app's socket.
-const BRIDGE_METHODS: &[&str] = &["status", "accounts", "conversations", "open", "continue"];
+const BRIDGE_METHODS: &[&str] = &[
+    "status",
+    "accounts",
+    "conversations",
+    "open",
+    "tabSessions",
+    "continue",
+];
 /// Keystrokes and size changes, which must reach a terminal in the order
 /// they were sent. They are quick, so one thread answers them in turn.
 const ORDERED_METHODS: &[&str] = &["writeSession", "resizeSession"];
@@ -239,6 +246,7 @@ impl Helper {
                 encode(Ok(core.cli_status()))
             }
             // Accounts
+            "rootAccount" => encode(core.root_account()),
             "listAccounts" => encode(core.list_accounts()),
             "createAccount" => encode(core.create_account(params::<Input<_>>(p)?.input)),
             "updateAccount" => encode(core.update_account(params::<Input<_>>(p)?.input)),

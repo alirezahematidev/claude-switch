@@ -3,9 +3,15 @@
  * the desktop app (`src/lib/auth-status.ts`), so both say the same thing.
  * No VS Code dependency, so it is tested directly.
  */
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { DEFAULT_ID, DEFAULT_NAME } from "./accounts";
 import type { Account } from "./bindings/Account";
 import type { AccountColor } from "./bindings/AccountColor";
 import type { AuthStatus } from "./bindings/AuthStatus";
+import type { BridgeAccount } from "./bindings/BridgeAccount";
+import type { RootAccount } from "./bindings/RootAccount";
 import type { SessionInfo } from "./bindings/SessionInfo";
 
 export const AUTH_STATUS: Record<AuthStatus, { label: string; description: string }> = {
@@ -35,7 +41,39 @@ export const AUTH_STATUS: Record<AuthStatus, { label: string; description: strin
     description:
       "Claude Code is signed in with a credential that may be shared by every profile, so this account is not isolated from the others.",
   },
+  duplicate: {
+    label: "Duplicate account",
+    description:
+      "This profile is signed in with an email that another account already uses. Sign in with a different account, or remove it.",
+  },
 };
+
+function isKnownStatus(status: string): status is AuthStatus {
+  return Object.hasOwn(AUTH_STATUS, status);
+}
+
+/** The wording of a status the extension may not know (a newer helper's). */
+export function authStatusInfo(status: string): { label: string; description: string } {
+  return isKnownStatus(status) ? AUTH_STATUS[status] : AUTH_STATUS.unknown;
+}
+
+/**
+ * The built-in default account as an entry of the account lists: Claude Code
+ * with no `CLAUDE_CONFIG_DIR`. `root` is `undefined` when the helper could not
+ * tell (an older helper, or not running).
+ */
+export function defaultAccount(root: RootAccount | undefined): BridgeAccount {
+  return {
+    id: DEFAULT_ID,
+    name: DEFAULT_NAME,
+    color: "slate",
+    detail: root?.email ?? null,
+    // Only for display: the default account has no CLAUDE_CONFIG_DIR.
+    configDir: path.join(os.homedir(), ".claude"),
+    signedIn: root?.signedIn ?? false,
+    status: root?.status ?? "Status unknown",
+  };
+}
 
 /** Display order in the color picker, as in the app. */
 export const ACCOUNT_COLORS: readonly AccountColor[] = [

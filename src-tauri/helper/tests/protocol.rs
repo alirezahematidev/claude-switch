@@ -13,16 +13,21 @@ use serde_json::{json, Value};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Signs in on `auth login`, reports the profile on `auth status`, and
-/// otherwise prints where it runs and echoes its input.
+/// Signs in on `auth login` (as `mock-login-email` if there is one), reports
+/// the profile on `auth status` (the default account, `~/.claude`, when
+/// `CLAUDE_CONFIG_DIR` is not set), and otherwise prints where it runs and
+/// echoes its input.
 const MOCK_CLAUDE: &str = r#"#!/bin/bash
 case "$1" in
   --version) echo "2.1.999 (Claude Code)"; exit 0 ;;
   auth)
     case "$2" in
       status)
-        if [ -f "$CLAUDE_CONFIG_DIR/mock-auth" ]; then
-          printf '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "user@example.com", "orgName": "Example"}\n'
+        if [ "${CLAUDE_CONFIG_DIR+set}" = set ]; then dir="$CLAUDE_CONFIG_DIR"; else dir="$HOME/.claude"; fi
+        if [ -f "$dir/mock-auth" ]; then
+          email=user@example.com
+          if [ -f "$dir/mock-email" ]; then email=$(cat "$dir/mock-email"); fi
+          printf '{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "email": "%s", "orgName": "Example"}\n' "$email"
           exit 0
         fi
         echo '{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}'
@@ -31,7 +36,13 @@ case "$1" in
         url='https://claude.com/cai/oauth/authorize?code=true&state=mock'
         printf "If the browser didn't open, visit: %s\r\n" "$url"
         printf 'claude.ai' > "$CLAUDE_CONFIG_DIR/mock-auth"
+        if [ -f "$CLAUDE_CONFIG_DIR/mock-login-email" ]; then
+          cp "$CLAUDE_CONFIG_DIR/mock-login-email" "$CLAUDE_CONFIG_DIR/mock-email"
+        fi
         echo "Login successful"
+        exit 0 ;;
+      logout)
+        rm -f "$CLAUDE_CONFIG_DIR/mock-auth" "$CLAUDE_CONFIG_DIR/mock-email"
         exit 0 ;;
     esac ;;
 esac
@@ -289,6 +300,139 @@ fn runs_accounts_sign_in_and_terminals() {
         assert!(Instant::now() < deadline, "the session kept running");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn new_account(helper: &mut Helper, name: &str) -> String {
+    let created = helper.ok(
+        "createAccount",
+        json!({ "input": { "name": name, "color": "blue" } }),
+    );
+    created["id"].as_str().unwrap().to_string()
+}
+
+fn sign_in(helper: &mut Helper, id: &str) {
+    helper.ok(
+        "startLogin",
+        json!({ "input": { "accountId": id, "method": "claudeai", "cols": 80, "rows": 24 } }),
+    );
+}
+
+#[test]
+fn refuses_to_sign_in_as_an_email_another_account_has() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(tmp.path()).unwrap();
+    let mock = mock_claude(&home);
+    let mut helper = Helper::start(&home);
+    helper.ok("setClaudeExecutable", json!({ "path": mock }));
+
+    // The default account is not signed in (it has no folder at all).
+    assert_eq!(
+        helper.ok("rootAccount", json!({})),
+        json!({
+            "signedIn": false,
+            "email": null,
+            "orgName": null,
+            "authMethod": null,
+            "status": "Not signed in",
+        })
+    );
+
+    let work = new_account(&mut helper, "Work");
+    sign_in(&mut helper, &work);
+    helper.wait_event("loginCompleted", |d| d["id"] == work.as_str());
+
+    // The second profile signs in as the same email: signed out again, and
+    // the sign-in ends as failed with the reason.
+    let second = new_account(&mut helper, "Second");
+    sign_in(&mut helper, &second);
+    let failed = helper.wait_event("loginProgress", |d| {
+        d["accountId"] == second.as_str() && d["phase"] == "failed"
+    });
+    assert_eq!(
+        failed["message"],
+        "user@example.com is already added as “Work”. Sign in with a different account."
+    );
+    let listed = helper.ok("listAccounts", json!({}));
+    let refused = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == second.as_str())
+        .unwrap();
+    assert_eq!(refused["authStatus"], "failed");
+    assert_eq!(refused["verifiedEmail"], Value::Null);
+    assert!(!home
+        .join("switch/profiles")
+        .join(&second)
+        .join("mock-auth")
+        .exists());
+
+    // Names and labels follow the same rule.
+    let duplicate = helper.call(
+        "createAccount",
+        json!({ "input": { "name": "Other", "label": " USER@example.com", "color": "blue" } }),
+    );
+    assert_eq!(duplicate["error"]["kind"], "duplicateEmail", "{duplicate}");
+    assert_eq!(
+        duplicate["error"]["message"],
+        "USER@example.com is already added as “Work”."
+    );
+    let rename = helper.call(
+        "updateAccount",
+        json!({ "input": { "id": second, "name": "user@example.com" } }),
+    );
+    assert_eq!(rename["error"]["kind"], "duplicateEmail", "{rename}");
+}
+
+#[test]
+fn reports_the_default_account_and_treats_its_email_as_taken() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = fs::canonicalize(tmp.path()).unwrap();
+    let mock = mock_claude(&home);
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::write(home.join(".claude/mock-auth"), "claude.ai").unwrap();
+    fs::write(home.join(".claude/mock-email"), "Root@Example.com").unwrap();
+    let mut helper = Helper::start(&home);
+    helper.ok("setClaudeExecutable", json!({ "path": mock }));
+
+    assert_eq!(
+        helper.ok("rootAccount", json!({})),
+        json!({
+            "signedIn": true,
+            "email": "Root@Example.com",
+            "orgName": "Example",
+            "authMethod": "claude.ai",
+            "status": "Signed in",
+        })
+    );
+
+    let duplicate = helper.call(
+        "createAccount",
+        json!({ "input": { "name": "me", "label": "ROOT@example.com", "color": "blue" } }),
+    );
+    assert_eq!(duplicate["error"]["kind"], "duplicateEmail", "{duplicate}");
+    assert_eq!(
+        duplicate["error"]["message"],
+        "ROOT@example.com is already the default Claude Code account (~/.claude)."
+    );
+
+    // A profile that signs in as the default account's email is refused.
+    let work = new_account(&mut helper, "Work");
+    fs::write(
+        home.join("switch/profiles")
+            .join(&work)
+            .join("mock-login-email"),
+        "root@example.com",
+    )
+    .unwrap();
+    sign_in(&mut helper, &work);
+    let failed = helper.wait_event("loginProgress", |d| {
+        d["accountId"] == work.as_str() && d["phase"] == "failed"
+    });
+    assert_eq!(
+        failed["message"],
+        "root@example.com is already the default Claude Code account (~/.claude). Sign in with a different account."
+    );
 }
 
 #[test]

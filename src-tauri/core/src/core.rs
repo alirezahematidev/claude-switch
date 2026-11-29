@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use ts_rs::TS;
@@ -21,6 +21,7 @@ use crate::cli::{self, CliExecutable, CliState, CliStatus};
 use crate::clock;
 use crate::db::Database;
 use crate::domain::*;
+use crate::duplicates::{self, Holder};
 use crate::editor_settings;
 use crate::editors::{self, EditorAccount, EditorAccountMode, EditorInfo};
 use crate::env::{self, EnvConflict};
@@ -47,6 +48,10 @@ const EDITOR_LAUNCH_WAIT: Duration = Duration::from_secs(20);
 const EXTENSION_INSTALL_WAIT: Duration = Duration::from_secs(120);
 /// Time for the editor to focus the project's window before a link is sent.
 const EDITOR_FOCUS_DELAY: Duration = Duration::from_millis(1200);
+/// How long the root account's status is reused (it takes a CLI call).
+const ROOT_STATUS_TTL: Duration = Duration::from_secs(10);
+/// What the editor bridge's `continue` calls the root account.
+pub const ROOT_ACCOUNT_ID: &str = "default";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -182,6 +187,8 @@ pub struct AppCore {
     /// SQLite's `data_version` when this process last caught up with changes
     /// made by another (the app and the editor helper share the database).
     data_version: Mutex<Option<i64>>,
+    /// The root account's last status and when it was read.
+    root: Mutex<Option<(Instant, RootAccount)>>,
     this: Weak<AppCore>,
 }
 
@@ -231,6 +238,7 @@ impl AppCore {
             login_shell_override: RwLock::new(None),
             login_env: OnceLock::new(),
             data_version: Mutex::new(None),
+            root: Mutex::new(None),
             this: weak.clone(),
         }))
     }
@@ -500,6 +508,136 @@ impl AppCore {
     }
 
     // -----------------------------------------------------------------------
+    // The root ("Default") account
+    // -----------------------------------------------------------------------
+
+    /// Status of the account Claude Code uses with no `CLAUDE_CONFIG_DIR`
+    /// (`~/.claude`, `~/.claude.json`, the Keychain item without a hash).
+    /// The last answer is reused for [`ROOT_STATUS_TTL`].
+    pub fn root_account(&self) -> AppResult<RootAccount> {
+        if let Some((read_at, root)) = lock(&self.root).as_ref() {
+            if read_at.elapsed() < ROOT_STATUS_TTL {
+                return Ok(root.clone());
+            }
+        }
+        self.refresh_root_account()
+    }
+
+    /// [`Self::root_account`], asking Claude Code again.
+    pub fn refresh_root_account(&self) -> AppResult<RootAccount> {
+        let exe = self.cli()?;
+        // `CLAUDE_CONFIG_DIR` must be absent, not set to `~/.claude`; the
+        // probe removes it.
+        let env = self.env_for("", Some(&exe), false);
+        let report = cli::probe_root_auth_status(&exe.path, &env, &self.paths.home)?;
+        let root = cli::root_account(&report);
+        *lock(&self.root) = Some((Instant::now(), root.clone()));
+        Ok(root)
+    }
+
+    /// The email the root account is signed in with, if it is. A root that
+    /// cannot be read has no email as far as duplicate checks go.
+    fn root_email(&self, fresh: bool) -> Option<String> {
+        let root = if fresh {
+            self.refresh_root_account()
+        } else {
+            self.root_account()
+        };
+        root.ok().filter(|r| r.signed_in).and_then(|r| r.email)
+    }
+
+    // -----------------------------------------------------------------------
+    // Duplicate accounts
+    // -----------------------------------------------------------------------
+
+    /// Rejects a name or label that is an email another account (or the root
+    /// account) already has. `exclude` is the account being edited.
+    fn ensure_no_duplicate_text(&self, exclude: Option<&str>, texts: &[&str]) -> AppResult<()> {
+        let candidates: Vec<&str> = texts
+            .iter()
+            .copied()
+            .filter(|t| duplicates::looks_like_email(t))
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let accounts = store::list_accounts(&self.db.conn())?;
+        let root = self.root_email(false);
+        for text in candidates {
+            if let Some(holder) =
+                duplicates::holder_of_text(&accounts, exclude, text, root.as_deref())
+            {
+                return Err(AppError::DuplicateEmail(holder.already_added(text.trim())));
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks accounts that are signed in as an email another account (created
+    /// earlier) or the root account already has as `duplicate`, and puts
+    /// accounts that no longer are one back. Never signs anything out.
+    fn reconcile_duplicates(&self) {
+        let accounts = match store::list_accounts(&self.db.conn()) {
+            Ok(accounts) => accounts,
+            Err(e) => {
+                log::warn!("could not check for duplicate accounts: {e}");
+                return;
+            }
+        };
+        let root = self.root_email(false);
+        let conn = self.db.conn();
+        for account in &accounts {
+            if !matches!(
+                account.auth_status,
+                AuthStatus::Authenticated | AuthStatus::Duplicate
+            ) {
+                continue;
+            }
+            let holder = duplicates::earlier_holder(&accounts, account, root.as_deref());
+            let (status, detail) = match &holder {
+                Some(holder) => (AuthStatus::Duplicate, Some(holder.same_account_detail())),
+                None => (AuthStatus::Authenticated, None),
+            };
+            if account.auth_status == status && account.auth_detail == detail {
+                continue;
+            }
+            if let Err(e) = store::set_auth_status(&conn, &account.id, status, detail.as_deref()) {
+                log::warn!("could not update the status of {}: {e}", account.id);
+            }
+        }
+    }
+
+    /// If a sign-in that just completed in `account`'s profile is as an
+    /// email another account (or the root account) already has, signs the
+    /// profile out again and returns the message to fail the sign-in with.
+    fn reject_duplicate_login(
+        &self,
+        uuid: &Uuid,
+        account: &Account,
+        obs: &AuthObservation,
+    ) -> Option<String> {
+        // Credentials that are not scoped to the profile are the same
+        // everywhere; that is reported separately.
+        if obs.status != AuthStatus::Authenticated {
+            return None;
+        }
+        let email = obs.email.as_deref()?.trim();
+        let accounts = store::list_accounts(&self.db.conn()).ok()?;
+        let root = self.root_email(true);
+        let holder: Holder = duplicates::holder_of(&accounts, &account.id, email, root.as_deref())?;
+        let mut message = format!(
+            "{} Sign in with a different account.",
+            holder.already_added(email)
+        );
+        if let Err(e) = self.sign_out(uuid, account) {
+            log::warn!("could not sign out duplicate login of {}: {e}", account.id);
+            message.push_str(" Claude Switch could not sign this profile out again.");
+        }
+        log::info!("sign-in for {} refused: duplicate account", account.id);
+        Some(message)
+    }
+
+    // -----------------------------------------------------------------------
     // Accounts
     // -----------------------------------------------------------------------
 
@@ -538,6 +676,7 @@ impl AppCore {
         let name = validate_name(&input.name, "Account")?;
         let label = validate_optional_line(input.label.as_deref(), 254, "Label")?;
         let notes = validate_notes(input.notes.as_deref())?;
+        self.ensure_no_duplicate_text(None, &[&name, label.as_deref().unwrap_or_default()])?;
         let id = Uuid::new_v4();
         let id_str = id.hyphenated().to_string();
 
@@ -593,6 +732,21 @@ impl AppCore {
             None => current.notes.clone(),
         };
         let color = input.color.unwrap_or(current.color);
+        // Only values that change are checked, so an account that already
+        // has a clashing name can still be edited otherwise.
+        let changed_name = (duplicates::normalize(&name) != duplicates::normalize(&current.name))
+            .then_some(name.as_str());
+        let changed_label = label.as_deref().filter(|l| {
+            duplicates::normalize(l)
+                != duplicates::normalize(current.label.as_deref().unwrap_or_default())
+        });
+        self.ensure_no_duplicate_text(
+            Some(&id),
+            &[
+                changed_name.unwrap_or_default(),
+                changed_label.unwrap_or_default(),
+            ],
+        )?;
         // The profile path is intentionally not updatable.
         store::update_account_fields(
             &self.db.conn(),
@@ -755,6 +909,7 @@ impl AppCore {
         let account = store::require_account(&self.db.conn(), &id)?;
         let observation = self.observe_auth(&uuid, &account);
         store::record_auth_observation(&self.db.conn(), &id, &observation, &clock::now())?;
+        self.reconcile_duplicates();
         self.emit(CoreEvent::Changed(ChangeScope::Accounts));
         self.account(&id)
     }
@@ -1523,25 +1678,40 @@ impl AppCore {
 
     /// Copies a conversation of `cwd` into a signed-in account's profile so
     /// that account can resume it. The source (an account, or `~/.claude`
-    /// for `None`) is only read. Returns the target profile.
+    /// for `None`) is only read. `to` is `None` for `~/.claude`, which must
+    /// then be signed in. Returns the target profile.
     fn hand_over_parsed(
         &self,
         cwd: &Path,
         session: &Uuid,
         from: Option<Uuid>,
-        to: Uuid,
+        to: Option<Uuid>,
     ) -> AppResult<(PathBuf, CopyOutcome)> {
-        if from == Some(to) {
+        if from == to {
             return Err(AppError::invalid(
                 "Choose a different account to continue with",
             ));
         }
-        let to_id = to.hyphenated().to_string();
-        let target = store::require_account(&self.db.conn(), &to_id)?;
-        if target.auth_status != AuthStatus::Authenticated {
-            return Err(AppError::AuthRequired);
-        }
-        let to_dir = self.paths.verify_profile_dir(&to, &target.config_dir)?;
+        let (to_id, to_dir) = match to {
+            Some(to) => {
+                let to_id = to.hyphenated().to_string();
+                let target = store::require_account(&self.db.conn(), &to_id)?;
+                if target.auth_status != AuthStatus::Authenticated {
+                    return Err(AppError::AuthRequired);
+                }
+                let dir = self.paths.verify_profile_dir(&to, &target.config_dir)?;
+                (to_id, dir)
+            }
+            None => {
+                if !self.refresh_root_account()?.signed_in {
+                    return Err(AppError::AuthRequired);
+                }
+                let dir = self
+                    .default_config_dir()
+                    .ok_or_else(|| AppError::NotFound("The default account's folder".into()))?;
+                (ROOT_ACCOUNT_ID.to_string(), dir)
+            }
+        };
         let from_dir = match from {
             Some(uuid) => {
                 let source =
@@ -1562,7 +1732,8 @@ impl AppCore {
 
     /// [`Self::hand_over_parsed`] for the editor extension, which resumes the
     /// conversation itself. `dir` must come from
-    /// [`Self::validate_working_dir`].
+    /// [`Self::validate_working_dir`]. An account ID of `"default"` (or no
+    /// source) means `~/.claude`.
     pub fn hand_over(
         &self,
         dir: &Path,
@@ -1572,9 +1743,12 @@ impl AppCore {
     ) -> AppResult<CopyOutcome> {
         let session = parse_id(session_id, "Conversation")?;
         let from = from_account_id
+            .filter(|a| *a != ROOT_ACCOUNT_ID)
             .map(|a| parse_id(a, "Account"))
             .transpose()?;
-        let to = parse_id(to_account_id, "Account")?;
+        let to = (to_account_id != ROOT_ACCOUNT_ID)
+            .then(|| parse_id(to_account_id, "Account"))
+            .transpose()?;
         let (_, outcome) = self.hand_over_parsed(dir, &session, from, to)?;
         Ok(outcome)
     }
@@ -1615,7 +1789,7 @@ impl AppCore {
             .map(|id| self.find_editor(id))
             .transpose()?;
 
-        let (to_dir, outcome) = self.hand_over_parsed(&cwd, &session, from, to_uuid)?;
+        let (to_dir, outcome) = self.hand_over_parsed(&cwd, &session, from, Some(to_uuid))?;
         let copied = outcome != CopyOutcome::Unchanged;
 
         let Some(editor) = editor else {
@@ -2154,11 +2328,21 @@ impl AppCore {
         match session.kind {
             SessionKind::Login => {
                 let mut obs = self.observe_auth(&uuid, &account);
-                let signed_in = matches!(
+                let mut signed_in = matches!(
                     obs.status,
                     AuthStatus::Authenticated | AuthStatus::UnsupportedIsolation
                 );
-                if !signed_in {
+                if let Some(message) = self.reject_duplicate_login(&uuid, &account, &obs) {
+                    // Signed out again; the email is not recorded.
+                    signed_in = false;
+                    obs = AuthObservation {
+                        status: AuthStatus::Failed,
+                        method: None,
+                        email: None,
+                        org_name: None,
+                        detail: Some(message),
+                    };
+                } else if !signed_in {
                     let reported = lock(&self.logins)
                         .get(session_id)
                         .and_then(|p| lock(p).progress().message.clone());
@@ -2182,6 +2366,7 @@ impl AppCore {
                 ) {
                     log::warn!("could not record login result: {e}");
                 }
+                self.reconcile_duplicates();
                 self.emit(CoreEvent::Changed(ChangeScope::Accounts));
                 if signed_in {
                     if let Ok(account) = self.account(&account.id) {
@@ -2200,6 +2385,7 @@ impl AppCore {
                 ) {
                     log::warn!("could not record status after session exit: {e}");
                 }
+                self.reconcile_duplicates();
                 self.emit(CoreEvent::Changed(ChangeScope::Accounts));
                 if !user_stopped {
                     self.emit(CoreEvent::SessionFinished {

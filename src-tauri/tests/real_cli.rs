@@ -74,6 +74,34 @@ fn fresh_profile_is_isolated_from_existing_logins() {
 
 #[test]
 #[ignore = "requires an installed Claude Code CLI"]
+fn the_default_account_is_read_without_a_config_dir() {
+    let (_tmp, core, _paths) = real_core();
+    let status = core.refresh_cli();
+    assert!(status.version.is_some(), "{:?}", status.message);
+    // Read only: `claude auth status` with no CLAUDE_CONFIG_DIR. Whether the
+    // machine's default account is signed in is not asserted (and the email
+    // is not printed).
+    let root = core.refresh_root_account().unwrap();
+    println!(
+        "default account: {} (signed in: {}, method {:?})",
+        root.status, root.signed_in, root.auth_method
+    );
+    assert_eq!(
+        root.status,
+        if root.signed_in {
+            "Signed in"
+        } else {
+            "Not signed in"
+        }
+    );
+    assert_eq!(
+        root.signed_in,
+        root.email.is_some() || root.auth_method.is_some()
+    );
+}
+
+#[test]
+#[ignore = "requires an installed Claude Code CLI"]
 fn interactive_cli_runs_in_a_pty_and_stops_cleanly() {
     let (_tmp, core, paths) = real_core();
     let account = core

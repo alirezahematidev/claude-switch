@@ -201,6 +201,21 @@ pub fn record_auth_observation(
     Ok(())
 }
 
+/// Changes only the status and its explanation, for re-classifying an account
+/// whose last observation was kept (a duplicate, or no longer one).
+pub fn set_auth_status(
+    conn: &Connection,
+    id: &str,
+    status: AuthStatus,
+    detail: Option<&str>,
+) -> AppResult<()> {
+    conn.execute(
+        "UPDATE accounts SET auth_status = ?2, auth_detail = ?3 WHERE id = ?1",
+        params![id, status.as_str(), detail],
+    )?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Projects
 // ---------------------------------------------------------------------------
