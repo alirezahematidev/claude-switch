@@ -15,16 +15,21 @@
 //! that account continue it.
 //!
 //! Files are copied byte for byte. Their format belongs to Claude Code and is
-//! never parsed. A transcript is compared with an existing copy only to avoid
-//! replacing one that has diverged.
+//! otherwise left alone: a transcript is compared with an existing copy only
+//! to avoid replacing one that has diverged, and then only its conversation
+//! entries count, the lines with a top-level `uuid`. The other lines are
+//! metadata (`cost-state`, `last-prompt`, `mode`, ...) that Claude Code appends
+//! when a process starts or exits, so two copies of the same conversation
+//! often differ in them without either having continued it.
 
 use std::cmp::Reverse;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
@@ -139,9 +144,11 @@ pub fn list(config_dir: &Path, cwd: &Path) -> Vec<Transcript> {
 /// Copies one conversation from `from` to `to` (both configuration folders).
 ///
 /// The transcript is copied whole. An existing copy in `to` is replaced only
-/// when it is an earlier state of the same transcript (a byte prefix of the
-/// source), so nothing written in the target profile is lost. Subagent
-/// output and `/rewind` checkpoints are added best effort.
+/// when its conversation is an earlier state of the source's (its entries are
+/// the first entries of the source's), so nothing written in the target
+/// profile is lost; one with the same entries is left as it is, whatever
+/// metadata lines differ. Subagent output and `/rewind` checkpoints are added
+/// best effort.
 pub fn copy(from: &Path, to: &Path, cwd: &Path, session_id: &Uuid) -> AppResult<CopyOutcome> {
     let not_found = || AppError::NotFound("Conversation".into());
     let id = session_id.hyphenated().to_string();
@@ -202,51 +209,66 @@ pub fn copy(from: &Path, to: &Path, cwd: &Path, session_id: &Uuid) -> AppResult<
     Ok(outcome)
 }
 
+/// How a conversation's entries compare with another copy's.
 enum Prefix {
+    /// Both have the same entries.
     Equal,
-    /// The first file is a strict prefix of the second.
+    /// The first has the first entries of the second, and fewer.
     Shorter,
     Diverged,
 }
 
-fn compare(existing: &Path, source: &Path) -> io::Result<Prefix> {
-    let mut a = BufReader::new(File::open(existing)?);
-    let mut b = BufReader::new(File::open(source)?);
-    let mut buf_a = [0u8; 64 * 1024];
-    let mut buf_b = [0u8; 64 * 1024];
-    loop {
-        let n = read_full(&mut a, &mut buf_a)?;
-        let m = read_full(&mut b, &mut buf_b)?;
-        if buf_a[..n.min(m)] != buf_b[..n.min(m)] {
-            return Ok(Prefix::Diverged);
+/// A transcript line, as far as the comparison reads it.
+#[derive(Deserialize)]
+struct Line {
+    uuid: Option<String>,
+}
+
+/// The `uuid` of each conversation entry of a transcript, in order. A line
+/// that is not a JSON object with a string `uuid` (metadata, or the half
+/// written last line of a transcript that is still being appended to) is
+/// not an entry.
+struct Entries<R> {
+    reader: R,
+    line: Vec<u8>,
+}
+
+impl<R: BufRead> Entries<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            line: Vec::new(),
         }
-        match (n, m) {
-            (0, 0) => return Ok(Prefix::Equal),
-            (n, m) if n == m => continue,
-            (n, m) if n < m => {
-                // The existing copy ended first.
-                return Ok(if read_full(&mut a, &mut buf_a)? == 0 {
-                    Prefix::Shorter
-                } else {
-                    Prefix::Diverged
-                });
+    }
+
+    fn next_uuid(&mut self) -> io::Result<Option<String>> {
+        loop {
+            self.line.clear();
+            if self.reader.read_until(b'\n', &mut self.line)? == 0 {
+                return Ok(None);
             }
-            _ => return Ok(Prefix::Diverged),
+            if let Ok(Line { uuid: Some(uuid) }) = serde_json::from_slice(&self.line) {
+                return Ok(Some(uuid));
+            }
         }
     }
 }
 
-fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
-    let mut total = 0;
-    while total < buf.len() {
-        match r.read(&mut buf[total..]) {
-            Ok(0) => break,
-            Ok(n) => total += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
+/// Compares the conversation entries of `existing` (the target's copy) with
+/// those of `source`, one at a time, so a large transcript is never held in
+/// memory.
+fn compare(existing: &Path, source: &Path) -> io::Result<Prefix> {
+    let mut a = Entries::new(BufReader::new(File::open(existing)?));
+    let mut b = Entries::new(BufReader::new(File::open(source)?));
+    loop {
+        match (a.next_uuid()?, b.next_uuid()?) {
+            (None, None) => return Ok(Prefix::Equal),
+            (None, Some(_)) => return Ok(Prefix::Shorter),
+            (Some(_), None) => return Ok(Prefix::Diverged),
+            (Some(x), Some(y)) if x == y => {}
+            (Some(_), Some(_)) => return Ok(Prefix::Diverged),
         }
     }
-    Ok(total)
 }
 
 /// Creates a directory (mode 0700) unless it already exists as a real
@@ -420,28 +442,151 @@ mod tests {
         assert!(names.iter().all(|n| !n.ends_with(TEMP_SUFFIX)));
     }
 
+    /// A conversation entry, as Claude Code writes it.
+    fn entry(uuid: &str, text: &str) -> String {
+        format!("{{\"type\":\"user\",\"uuid\":\"{uuid}\",\"message\":\"{text}\"}}\n")
+    }
+
+    /// A metadata line: no top-level `uuid`, a `uuid`-like value only nested.
+    fn meta(kind: &str, value: &str) -> String {
+        format!("{{\"type\":\"{kind}\",\"value\":\"{value}\",\"nested\":{{\"uuid\":\"n\"}}}}\n")
+    }
+
     #[test]
     fn updates_an_earlier_copy_but_never_a_diverged_one() {
         let tmp = tempfile::tempdir().unwrap();
         let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
         let cwd = Path::new("/work/app");
-        write_transcript(&a, cwd, "line 1\nline 2\n");
-        let target = write_transcript(&b, cwd, "line 1\n");
+        let (one, two, three) = (entry("u1", "one"), entry("u2", "two"), entry("u3", "three"));
+        write_transcript(&a, cwd, &format!("{one}{two}"));
+        let target = write_transcript(&b, cwd, &one);
 
         assert_eq!(copy(&a, &b, cwd, &session()).unwrap(), CopyOutcome::Updated);
-        assert_eq!(fs::read_to_string(&target).unwrap(), "line 1\nline 2\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), format!("{one}{two}"));
         assert_eq!(
             copy(&a, &b, cwd, &session()).unwrap(),
             CopyOutcome::Unchanged
         );
 
-        fs::write(&target, "line 1\nother\n").unwrap();
+        // A different entry at the same place: the other account continued it.
+        let other = format!("{one}{}", entry("u2-other", "two"));
+        fs::write(&target, &other).unwrap();
         let err = copy(&a, &b, cwd, &session()).unwrap_err();
         assert!(matches!(err, AppError::Conflict(_)));
-        assert_eq!(fs::read_to_string(&target).unwrap(), "line 1\nother\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), other);
 
-        // A longer copy in the target is newer than the source: keep it.
-        fs::write(&target, "line 1\nline 2\nline 3\n").unwrap();
+        // More entries in the target than the source has: it is newer, keep it.
+        fs::write(&target, format!("{one}{two}{three}")).unwrap();
+        assert!(matches!(
+            copy(&a, &b, cwd, &session()).unwrap_err(),
+            AppError::Conflict(_)
+        ));
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("{one}{two}{three}")
+        );
+    }
+
+    #[test]
+    fn metadata_lines_do_not_make_copies_differ() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let cwd = Path::new("/work/app");
+        let (one, two) = (entry("u1", "one"), entry("u2", "two"));
+        let early = format!("{one}{}", meta("mode", "default"));
+        let source = write_transcript(&a, cwd, &early);
+        fs::create_dir_all(&b).unwrap();
+        let target = b.join(PROJECTS).join(folder_name(cwd).unwrap());
+        assert_eq!(copy(&a, &b, cwd, &session()).unwrap(), CopyOutcome::Copied);
+        let target = target.join(format!("{ID}.jsonl"));
+
+        // The source's process exits and appends metadata; the resumed process
+        // in the target appends its own: the files differ, the conversation
+        // does not.
+        fs::write(
+            &source,
+            format!(
+                "{early}{}{}",
+                meta("cost-state", "1"),
+                meta("last-prompt", "hi")
+            ),
+        )
+        .unwrap();
+        fs::write(&target, format!("{early}{}", meta("mode", "plan"))).unwrap();
+        let kept = fs::read_to_string(&target).unwrap();
+        assert_eq!(
+            copy(&a, &b, cwd, &session()).unwrap(),
+            CopyOutcome::Unchanged
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), kept);
+
+        // New entries on the source (the process answered after the first
+        // copy) are carried over; the target's metadata is replaced.
+        fs::write(
+            &source,
+            format!("{early}{two}{}", meta("last-prompt", "hi")),
+        )
+        .unwrap();
+        assert_eq!(copy(&a, &b, cwd, &session()).unwrap(), CopyOutcome::Updated);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            fs::read_to_string(&source).unwrap()
+        );
+
+        // Coming back: the target continued, the old account only has metadata
+        // after it. Copying the continuation back is an update, not a conflict.
+        let three = entry("u3", "three");
+        fs::write(
+            &target,
+            format!("{early}{two}{three}{}", meta("mode", "plan")),
+        )
+        .unwrap();
+        fs::write(&source, format!("{early}{two}{}", meta("cost-state", "9"))).unwrap();
+        assert_eq!(copy(&b, &a, cwd, &session()).unwrap(), CopyOutcome::Updated);
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            format!("{early}{two}{three}{}", meta("mode", "plan"))
+        );
+
+        // A different entry is a conflict whatever the metadata says.
+        fs::write(&target, format!("{early}{}", entry("u2-other", "two"))).unwrap();
+        fs::write(&source, format!("{early}{two}")).unwrap();
+        assert!(matches!(
+            copy(&a, &b, cwd, &session()).unwrap_err(),
+            AppError::Conflict(_)
+        ));
+    }
+
+    #[test]
+    fn lines_that_are_not_entries_are_ignored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        let cwd = Path::new("/work/app");
+        let one = entry("u1", "one");
+        let junk = "not json\n[1,2]\n{\"uuid\":5}\n\n{\"type\":\"summary\",\"leafUuid\":\"x\"}\n";
+        write_transcript(&a, cwd, &format!("{one}{junk}{one}"));
+        // The target was copied while the source's last line was half written.
+        let target = write_transcript(&b, cwd, &format!("{one}{{\"type\":\"user\",\"uuid\":\"u1"));
+        assert_eq!(copy(&a, &b, cwd, &session()).unwrap(), CopyOutcome::Updated);
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            format!("{one}{junk}{one}")
+        );
+        // Entries repeat positionally: [u1] is a prefix of [u1, u1], not equal.
+        assert_eq!(
+            copy(&a, &b, cwd, &session()).unwrap(),
+            CopyOutcome::Unchanged
+        );
+
+        // A transcript without entries is the same as another without any.
+        write_transcript(&a, cwd, &meta("mode", "a"));
+        write_transcript(&b, cwd, &meta("mode", "b"));
+        assert_eq!(
+            copy(&a, &b, cwd, &session()).unwrap(),
+            CopyOutcome::Unchanged
+        );
+        // ...but not as one the other account continued.
+        write_transcript(&b, cwd, &one);
         assert!(matches!(
             copy(&a, &b, cwd, &session()).unwrap_err(),
             AppError::Conflict(_)
@@ -453,10 +598,24 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
         let cwd = Path::new("/work/app");
-        let long = "x".repeat(200_000);
-        write_transcript(&a, cwd, &format!("{long}tail"));
-        write_transcript(&b, cwd, &long);
+        // One entry longer than any buffer, then many short ones.
+        let long = entry("u0", &"x".repeat(200_000));
+        let many: String = (1..2_000)
+            .map(|i| entry(&format!("u{i}"), "short"))
+            .collect();
+        let tail = entry("last", "tail");
+        write_transcript(&a, cwd, &format!("{long}{many}{tail}"));
+        let target = write_transcript(&b, cwd, &format!("{long}{many}"));
         assert_eq!(copy(&a, &b, cwd, &session()).unwrap(), CopyOutcome::Updated);
+        assert_eq!(
+            copy(&a, &b, cwd, &session()).unwrap(),
+            CopyOutcome::Unchanged
+        );
+        fs::write(&target, format!("{long}{}{many}", entry("other", "x"))).unwrap();
+        assert!(matches!(
+            copy(&a, &b, cwd, &session()).unwrap_err(),
+            AppError::Conflict(_)
+        ));
     }
 
     #[test]

@@ -3,4 +3,4 @@
 /**
  * Stable error categories exposed to the frontend.
  */
-export type ErrorKind = "claudeNotInstalled" | "executableNotFound" | "unsupportedCliVersion" | "invalidConfigDir" | "authRequired" | "authFailed" | "isolationUnsupported" | "projectDirMissing" | "permissionDenied" | "ptyCreation" | "processStart" | "processTermination" | "database" | "invalidInput" | "dataCorruption" | "notFound" | "conflict" | "io";
+export type ErrorKind = "claudeNotInstalled" | "executableNotFound" | "unsupportedCliVersion" | "invalidConfigDir" | "authRequired" | "authFailed" | "isolationUnsupported" | "projectDirMissing" | "permissionDenied" | "ptyCreation" | "processStart" | "processTermination" | "database" | "invalidInput" | "dataCorruption" | "notFound" | "conflict" | "io" | "duplicateEmail";

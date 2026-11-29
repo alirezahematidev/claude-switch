@@ -9,12 +9,13 @@
  */
 import { spawn } from "node:child_process";
 
-import { isRecord } from "./accounts";
+import { CONFIG_DIR, isRecord } from "./accounts";
 import type { Account } from "./bindings/Account";
 import type { BridgeAccount } from "./bindings/BridgeAccount";
 import type { BridgeConversation } from "./bindings/BridgeConversation";
 import type { BridgeHandOver } from "./bindings/BridgeHandOver";
 import type { BridgeOpenConversation } from "./bindings/BridgeOpenConversation";
+import type { BridgeTabSession } from "./bindings/BridgeTabSession";
 import type { ChangeScope } from "./bindings/ChangeScope";
 import type { CliStatus } from "./bindings/CliStatus";
 import type { ContinueConversationInput } from "./bindings/ContinueConversationInput";
@@ -25,6 +26,7 @@ import type { LoginProgress } from "./bindings/LoginProgress";
 import type { OpenInEditorInput } from "./bindings/OpenInEditorInput";
 import type { OpenInEditorResult } from "./bindings/OpenInEditorResult";
 import type { Project } from "./bindings/Project";
+import type { RootAccount } from "./bindings/RootAccount";
 import type { SessionInfo } from "./bindings/SessionInfo";
 import type { StartLoginInput } from "./bindings/StartLoginInput";
 import type { StartSessionInput } from "./bindings/StartSessionInput";
@@ -75,8 +77,25 @@ export interface HelperProcess {
   kill(): unknown;
 }
 
+/**
+ * The helper's environment: this window's own, without `CLAUDE_CONFIG_DIR`.
+ * Claude Switch sets that variable here for the account this window uses, but
+ * the helper runs Claude Code for every account (and for the default one)
+ * and chooses the folder itself.
+ */
+export function helperEnv(env: Record<string, string | undefined>): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      (entry): entry is [string, string] => entry[0] !== CONFIG_DIR && entry[1] !== undefined,
+    ),
+  );
+}
+
 export function spawnHelper(path: string, version: string): HelperProcess {
-  return spawn(path, ["--app-version", version], { stdio: ["pipe", "pipe", "pipe"] });
+  return spawn(path, ["--app-version", version], {
+    stdio: ["pipe", "pipe", "pipe"],
+    env: helperEnv(process.env),
+  });
 }
 
 interface Pending {
@@ -272,10 +291,19 @@ export class Helper {
 
   // The editor bridge's methods, which the account switcher uses.
   accounts = () => this.call<BridgeAccount[]>("accounts");
+  /** The default account's login: Claude Code with no `CLAUDE_CONFIG_DIR`. */
+  rootAccount = () => this.call<RootAccount>("rootAccount");
   conversations = (directory: string) =>
     this.call<BridgeConversation[]>("conversations", { directory });
   openConversations = (parentPid: number) =>
     this.call<BridgeOpenConversation[]>("open", { parentPid });
+  /**
+   * The conversations Claude Code's extension remembers for its tabs in the
+   * workspace whose state file is `stateDb`: those of live tabs, and of tabs
+   * that have not started since the window opened. Best effort; rejects when
+   * the record cannot be read.
+   */
+  tabSessions = (stateDb: string) => this.call<BridgeTabSession[]>("tabSessions", { stateDb });
   handOver = (
     directory: string,
     sessionId: string,

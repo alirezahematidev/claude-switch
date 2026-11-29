@@ -15,11 +15,21 @@ use claude_switch_lib::domain::{AccountColor, CreateAccountInput, SessionKind, S
 use claude_switch_lib::paths::AppPaths;
 use claude_switch_lib::settings::SettingsPatch;
 
-/// Behaviour of the mock is driven by marker files in `$CLAUDE_CONFIG_DIR`:
+/// Behaviour of the mock is driven by marker files in `$CLAUDE_CONFIG_DIR`
+/// (for the root account, which runs with the variable unset: `~/.claude`):
 /// * `mock-auth` – contents are the `authMethod` to report as signed in
+/// * `mock-email` – the email to report (default `user@example.com`)
+/// * `mock-login-email` – the email a successful login signs in as (copied
+///   to `mock-email`)
 /// * `mock-ignore-signals` – the interactive session ignores SIGHUP/SIGTERM
 pub const MOCK_CLAUDE: &str = r#"#!/bin/bash
 # Mock Claude Code used by automated tests.
+sign_in() {
+  printf 'claude.ai' > "$CLAUDE_CONFIG_DIR/mock-auth"
+  if [ -f "$CLAUDE_CONFIG_DIR/mock-login-email" ]; then
+    cp "$CLAUDE_CONFIG_DIR/mock-login-email" "$CLAUDE_CONFIG_DIR/mock-email"
+  fi
+}
 case "$1" in
   --version)
     echo "2.1.999 (Claude Code)"
@@ -28,9 +38,20 @@ case "$1" in
   auth)
     case "$2" in
       status)
-        if [ -f "$CLAUDE_CONFIG_DIR/mock-auth" ]; then
-          method=$(cat "$CLAUDE_CONFIG_DIR/mock-auth")
-          printf '{"loggedIn": true, "authMethod": "%s", "apiProvider": "firstParty", "email": "user@example.com", "orgName": "Example"}\n' "$method"
+        # Without CLAUDE_CONFIG_DIR Claude Code uses ~/.claude. Like the real
+        # thing, naming that folder explicitly (or setting the variable to
+        # nothing) is not the same: its login is not found then.
+        if [ "${CLAUDE_CONFIG_DIR+set}" = set ]; then
+          dir="$CLAUDE_CONFIG_DIR"
+          if [ -z "$dir" ] || [ "$dir" = "$HOME/.claude" ]; then dir=/nonexistent; fi
+        else
+          dir="$HOME/.claude"
+        fi
+        if [ -f "$dir/mock-auth" ]; then
+          method=$(cat "$dir/mock-auth")
+          email=user@example.com
+          if [ -f "$dir/mock-email" ]; then email=$(cat "$dir/mock-email"); fi
+          printf '{"loggedIn": true, "authMethod": "%s", "apiProvider": "firstParty", "email": "%s", "orgName": "Example"}\n' "$method" "$email"
           exit 0
         fi
         echo '{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}'
@@ -57,19 +78,19 @@ case "$1" in
             echo "Invalid code. Please make sure the full code was copied." >&2
           done
           if [ "$code" = "good-code#state" ]; then
-            printf 'claude.ai' > "$CLAUDE_CONFIG_DIR/mock-auth"
+            sign_in
             echo "Login successful."
             exit 0
           fi
           echo "Login failed: Request failed with status code 400"
           exit 1
         fi
-        printf 'claude.ai' > "$CLAUDE_CONFIG_DIR/mock-auth"
+        sign_in
         echo "Login successful"
         exit 0
         ;;
       logout)
-        rm -f "$CLAUDE_CONFIG_DIR/mock-auth"
+        rm -f "$CLAUDE_CONFIG_DIR/mock-auth" "$CLAUDE_CONFIG_DIR/mock-email"
         exit 0
         ;;
     esac
@@ -239,12 +260,44 @@ impl TestApp {
             .id
     }
 
-    /// An account that `claude auth status` reports as signed in.
+    /// An account that `claude auth status` reports as signed in, with its
+    /// own email (`<name>@example.com`, lowercased, spaces as dashes) so that
+    /// accounts are not duplicates of each other.
     pub fn signed_in_account(&self, name: &str) -> String {
+        self.signed_in_account_as(
+            name,
+            &format!("{}@example.com", name.to_lowercase().replace(' ', "-")),
+        )
+    }
+
+    /// An account that `claude auth status` reports as signed in as `email`.
+    pub fn signed_in_account_as(&self, name: &str, email: &str) -> String {
         let id = self.account(name);
-        fs::write(self.profile_dir(&id).join("mock-auth"), "claude.ai").unwrap();
+        let dir = self.profile_dir(&id);
+        fs::write(dir.join("mock-auth"), "claude.ai").unwrap();
+        fs::write(dir.join("mock-email"), email).unwrap();
         self.core.refresh_auth_status(&id).unwrap();
         id
+    }
+
+    /// `~/.claude`, the root account's folder.
+    pub fn root_dir(&self) -> PathBuf {
+        self.paths.home.join(".claude")
+    }
+
+    /// Signs the root account (no `CLAUDE_CONFIG_DIR`) in as `email`.
+    pub fn sign_in_root(&self, email: &str) {
+        let dir = self.root_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mock-auth"), "claude.ai").unwrap();
+        fs::write(dir.join("mock-email"), email).unwrap();
+    }
+
+    /// Signs the root account out.
+    pub fn sign_out_root(&self) {
+        let dir = self.root_dir();
+        let _ = fs::remove_file(dir.join("mock-auth"));
+        let _ = fs::remove_file(dir.join("mock-email"));
     }
 
     pub fn profile_dir(&self, account_id: &str) -> PathBuf {

@@ -93,6 +93,10 @@ pub enum AuthStatus {
     Failed,
     /// Signed in, but with a credential that is not scoped to this profile.
     UnsupportedIsolation,
+    /// Signed in as an email another account (created earlier) or the
+    /// default Claude Code account already has. Never signed out
+    /// automatically; the account just is not offered for switching.
+    Duplicate,
 }
 
 impl AuthStatus {
@@ -104,6 +108,7 @@ impl AuthStatus {
             AuthStatus::Unknown => "unknown",
             AuthStatus::Failed => "failed",
             AuthStatus::UnsupportedIsolation => "unsupported_isolation",
+            AuthStatus::Duplicate => "duplicate",
         }
     }
 
@@ -115,6 +120,7 @@ impl AuthStatus {
             "unknown" => AuthStatus::Unknown,
             "failed" => AuthStatus::Failed,
             "unsupported_isolation" => AuthStatus::UnsupportedIsolation,
+            "duplicate" => AuthStatus::Duplicate,
             other => {
                 return Err(AppError::DataCorruption(format!(
                     "unknown auth status {other:?}"
@@ -265,6 +271,24 @@ pub struct Account {
     /// Short, non-sensitive explanation of the status.
     pub auth_detail: Option<String>,
     pub running_sessions: u32,
+}
+
+/// The "Default" account: what `claude` uses with no `CLAUDE_CONFIG_DIR`
+/// (configuration in `~/.claude` and `~/.claude.json`, credentials in the
+/// Keychain item without a hash suffix).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../vscode-extension/src/bindings/")]
+pub struct RootAccount {
+    pub signed_in: bool,
+    /// Email reported by `claude auth status`.
+    pub email: Option<String>,
+    /// Organization reported by `claude auth status`.
+    pub org_name: Option<String>,
+    /// `authMethod` from `claude auth status` (`claude.ai`, `api_key`, ...).
+    pub auth_method: Option<String>,
+    /// Human-readable status, for example `Signed in` or `Not signed in`.
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]

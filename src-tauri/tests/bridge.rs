@@ -88,7 +88,7 @@ fn lists_accounts_and_hands_a_conversation_over() {
     assert_eq!(list[0]["name"], "Work");
     assert_eq!(list[0]["signedIn"], true);
     assert_eq!(list[0]["status"], "Signed in");
-    assert_eq!(list[0]["detail"], "user@example.com");
+    assert_eq!(list[0]["detail"], "work@example.com");
     assert_eq!(
         list[0]["configDir"],
         app.profile_dir(&a).display().to_string()
@@ -127,6 +127,102 @@ fn lists_accounts_and_hands_a_conversation_over() {
 }
 
 #[test]
+fn accounts_that_duplicate_another_are_not_signed_in() {
+    let app = TestApp::new();
+    let first = app.signed_in_account_as("Personal", "me@x.example");
+    let second = app.signed_in_account_as("Work", "work@x.example");
+    fs::write(app.profile_dir(&second).join("mock-email"), "Me@x.example").unwrap();
+    app.core.refresh_auth_status(&second).unwrap();
+    let sockets = socket_dir();
+    let (bridge, _) = start(&app, sockets.path());
+
+    let accounts = method(bridge.path(), "accounts", json!({}));
+    let list = accounts["result"].as_array().unwrap();
+    assert_eq!(list[0]["id"], first.as_str());
+    assert_eq!(list[0]["signedIn"], true);
+    assert_eq!(list[1]["id"], second.as_str());
+    assert_eq!(list[1]["signedIn"], false, "{accounts}");
+    assert_eq!(list[1]["status"], "Duplicate account");
+
+    // Nothing is handed to it.
+    let project = app.project_dir("site");
+    write_transcript(&app.profile_dir(&first), &project, CONVERSATION, "{}\n");
+    let handed = method(
+        bridge.path(),
+        "continue",
+        json!({ "directory": project, "sessionId": CONVERSATION, "fromAccountId": first, "toAccountId": second }),
+    );
+    assert_eq!(error_kind(&handed), "authRequired");
+    bridge.close();
+}
+
+#[test]
+fn hands_conversations_to_and_from_the_default_account() {
+    let app = TestApp::new();
+    let a = app.signed_in_account("Work");
+    let project = app.project_dir("site");
+    let folder = claude_switch_lib::transcripts::folder_name(&project).unwrap();
+    let in_default = app
+        .root_dir()
+        .join("projects")
+        .join(&folder)
+        .join(format!("{CONVERSATION}.jsonl"));
+    let source = write_transcript(&app.profile_dir(&a), &project, CONVERSATION, "{\"a\":1}\n");
+    let sockets = socket_dir();
+    let (bridge, _) = start(&app, sockets.path());
+    let dir = project.display().to_string();
+    let hand = |from: Value, to: &str| {
+        method(
+            bridge.path(),
+            "continue",
+            json!({ "directory": dir, "sessionId": CONVERSATION, "fromAccountId": from, "toAccountId": to }),
+        )
+    };
+
+    // Only into a default account that is signed in.
+    fs::create_dir_all(app.root_dir()).unwrap();
+    assert_eq!(error_kind(&hand(json!(a), "default")), "authRequired");
+    assert!(!in_default.exists());
+
+    app.sign_in_root("root@example.com");
+    assert_eq!(
+        hand(json!(a), "default")["result"],
+        json!({ "copied": true })
+    );
+    assert_eq!(fs::read_to_string(&in_default).unwrap(), "{\"a\":1}\n");
+    assert_eq!(
+        hand(json!(a), "default")["result"],
+        json!({ "copied": false })
+    );
+    assert_eq!(fs::read_to_string(&source).unwrap(), "{\"a\":1}\n");
+
+    // And out of it, named or not (`null` has always meant `~/.claude`).
+    let other = app.signed_in_account("Personal");
+    for from in [json!("default"), Value::Null] {
+        assert_eq!(
+            hand(from, &other)["result"],
+            json!({ "copied": true }),
+            "from default to an account"
+        );
+        let copy = app
+            .profile_dir(&other)
+            .join("projects")
+            .join(&folder)
+            .join(format!("{CONVERSATION}.jsonl"));
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "{\"a\":1}\n");
+        fs::remove_file(copy).unwrap();
+    }
+
+    // Not onto itself.
+    assert_eq!(
+        error_kind(&hand(json!("default"), "default")),
+        "invalidInput"
+    );
+    assert_eq!(error_kind(&hand(Value::Null, "default")), "invalidInput");
+    bridge.close();
+}
+
+#[test]
 fn lists_the_conversations_a_process_started() {
     let app = TestApp::new();
     let a = app.signed_in_account("Work");
@@ -160,6 +256,72 @@ fn lists_the_conversations_a_process_started() {
     assert_eq!(
         error_kind(&method(bridge.path(), "open", json!({}))),
         "invalidInput"
+    );
+    bridge.close();
+}
+
+#[test]
+fn lists_the_tabs_claude_code_remembers() {
+    let app = TestApp::new();
+    let sockets = socket_dir();
+    let (bridge, _) = start(&app, sockets.path());
+    // A workspace state as VS Code writes it, with synthetic content.
+    let workspace = tempfile::tempdir().unwrap();
+    let state = workspace.path().join("state.vscdb");
+    let conn = rusqlite::Connection::open(&state).unwrap();
+    conn.execute(
+        "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)",
+        [],
+    )
+    .unwrap();
+    let other = "9c1f8a5e-3a0c-4c55-9a43-0f3f2b6a9d11";
+    conn.execute(
+        "INSERT INTO ItemTable (key, value) VALUES ('Anthropic.claude-code', ?1)",
+        [json!({
+            "panelTabSessions": [
+                { "sessionId": CONVERSATION, "title": "Fix the build", "fullEditor": false },
+                { "sessionId": other, "title": "Fix the build" },
+            ],
+            "unrelated": { "commands": [1, 2, 3] },
+        })
+        .to_string()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let tabs = method(
+        bridge.path(),
+        "tabSessions",
+        json!({ "stateDb": state.display().to_string() }),
+    );
+    assert_eq!(
+        tabs["result"],
+        json!([
+            { "sessionId": CONVERSATION, "title": "Fix the build" },
+            { "sessionId": other, "title": "Fix the build" },
+        ]),
+        "{tabs}"
+    );
+
+    // Anything else is refused, or reported as not readable.
+    let kind =
+        |params: Value| error_kind(&method(bridge.path(), "tabSessions", params)).to_string();
+    assert_eq!(kind(json!({})), "invalidInput");
+    assert_eq!(kind(json!({ "stateDb": "state.vscdb" })), "invalidInput");
+    assert_eq!(
+        kind(json!({ "stateDb": "/etc/passwd" })),
+        "invalidInput",
+        "only a state.vscdb is read"
+    );
+    assert_eq!(
+        kind(json!({ "stateDb": state.display().to_string(), "extra": 1 })),
+        "invalidInput"
+    );
+    assert_eq!(
+        kind(
+            json!({ "stateDb": workspace.path().join("missing/state.vscdb").display().to_string() })
+        ),
+        "notFound"
     );
     bridge.close();
 }

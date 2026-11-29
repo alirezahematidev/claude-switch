@@ -6,12 +6,13 @@
  */
 import * as vscode from "vscode";
 
+import { isDuplicateStatus } from "./accounts";
 import type { Account } from "./bindings/Account";
 import type { LoginMethod } from "./bindings/LoginMethod";
 import type { LoginProgress } from "./bindings/LoginProgress";
 import type { SessionInfo } from "./bindings/SessionInfo";
 import type { Helper } from "./helper";
-import { validateLoginCode } from "./model";
+import { authStatusInfo, validateLoginCode } from "./model";
 
 const OPEN_PAGE = "Open Page";
 const ENTER_CODE = "Enter Code";
@@ -56,6 +57,8 @@ export async function signIn(helper: SignInHelper, account: Account): Promise<Ac
 
   let progress: LoginProgress | undefined;
   let signedIn: Account | undefined;
+  /** The sign-in finished with an email another account already uses. */
+  let duplicate: Account | undefined;
   let cancelled = false;
   // Assigned by the executor of `done` below, which runs at once.
   let finish!: () => void;
@@ -73,7 +76,8 @@ export async function signIn(helper: SignInHelper, account: Account): Promise<Ac
     }),
     helper.on("loginCompleted", (a) => {
       if (a.id !== account.id) return;
-      signedIn = a;
+      if (isDuplicateStatus(a.authStatus)) duplicate = a;
+      else signedIn = a;
       finish();
     }),
     helper.on("exited", () => {
@@ -185,7 +189,11 @@ export async function signIn(helper: SignInHelper, account: Account): Promise<Ac
     return signedIn;
   }
   if (cancelled) return undefined;
-  const reason = progress?.phase === "failed" && progress.message ? `: ${progress.message}` : ".";
+  const refused = duplicate
+    ? (duplicate.authDetail ?? authStatusInfo(duplicate.authStatus).description)
+    : undefined;
+  const failure = progress?.phase === "failed" ? progress.message : null;
+  const reason = (refused ?? failure) ? `: ${refused ?? failure}` : ".";
   const action = await vscode.window.showErrorMessage(
     `${account.name} was not signed in${reason}`,
     TRY_AGAIN,

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::domain::AuthStatus;
+use crate::domain::{AuthStatus, RootAccount};
 use crate::error::{AppError, AppResult};
 use crate::store::AuthObservation;
 
@@ -345,6 +345,45 @@ pub fn probe_auth_status(
     }
 }
 
+/// Runs `claude auth status --json` for the root ("Default") account: what
+/// Claude Code uses with no `CLAUDE_CONFIG_DIR` (`~/.claude`, `~/.claude.json`
+/// and the Keychain item without a hash suffix).
+///
+/// The variable is removed, not set: setting `CLAUDE_CONFIG_DIR=~/.claude`
+/// explicitly is not equivalent (Claude Code keys the Keychain entry to the
+/// directory it was given, and then reports not logged in).
+pub fn probe_root_auth_status(
+    exe: &Path,
+    env: &BTreeMap<String, String>,
+    cwd: &Path,
+) -> AppResult<AuthStatusReport> {
+    let mut env = env.clone();
+    env.remove("CLAUDE_CONFIG_DIR");
+    probe_auth_status(exe, &env, cwd)
+}
+
+/// What the root account's status report means for display and for the
+/// duplicate checks.
+pub fn root_account(report: &AuthStatusReport) -> RootAccount {
+    let non_empty = |s: &Option<String>| s.clone().filter(|v| !v.trim().is_empty());
+    if !report.logged_in {
+        return RootAccount {
+            signed_in: false,
+            email: None,
+            org_name: None,
+            auth_method: None,
+            status: "Not signed in".into(),
+        };
+    }
+    RootAccount {
+        signed_in: true,
+        email: non_empty(&report.email),
+        org_name: non_empty(&report.org_name),
+        auth_method: non_empty(&report.auth_method),
+        status: "Signed in".into(),
+    }
+}
+
 /// Auth methods whose credential Claude Code stores per configuration
 /// directory (documented: "Each directory has its own settings, session
 /// history, and claude.ai login or API key").
@@ -518,6 +557,26 @@ mod tests {
             interpret(&r, "/p/a", true).status,
             AuthStatus::Authenticated
         );
+    }
+
+    #[test]
+    fn root_account_reflects_the_report() {
+        let signed_in = root_account(&report(
+            r#"{"loggedIn": true, "authMethod": "claude.ai", "email": "me@x.com", "orgName": "Org"}"#,
+        ));
+        assert!(signed_in.signed_in);
+        assert_eq!(signed_in.email.as_deref(), Some("me@x.com"));
+        assert_eq!(signed_in.org_name.as_deref(), Some("Org"));
+        assert_eq!(signed_in.auth_method.as_deref(), Some("claude.ai"));
+        assert_eq!(signed_in.status, "Signed in");
+
+        let out = root_account(&report(
+            r#"{"loggedIn": false, "authMethod": "none", "email": ""}"#,
+        ));
+        assert!(!out.signed_in);
+        assert_eq!(out.email, None);
+        assert_eq!(out.auth_method, None);
+        assert_eq!(out.status, "Not signed in");
     }
 
     #[test]

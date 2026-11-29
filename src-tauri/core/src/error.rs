@@ -46,6 +46,10 @@ pub enum AppError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// The email already belongs to another account (or the default Claude
+    /// Code account). The message names it.
+    #[error("{0}")]
+    DuplicateEmail(String),
     #[error("File system error: {0}")]
     Io(String),
 }
@@ -73,6 +77,7 @@ pub enum ErrorKind {
     NotFound,
     Conflict,
     Io,
+    DuplicateEmail,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -104,6 +109,7 @@ impl AppError {
             AppError::NotFound(_) => ErrorKind::NotFound,
             AppError::Conflict(_) => ErrorKind::Conflict,
             AppError::Io(_) => ErrorKind::Io,
+            AppError::DuplicateEmail(_) => ErrorKind::DuplicateEmail,
         }
     }
 
@@ -165,6 +171,13 @@ mod tests {
         let json = serde_json::to_value(AppError::ProjectDirMissing("/tmp/x".into())).unwrap();
         assert_eq!(json["kind"], "projectDirMissing");
         assert_eq!(json["message"], "The project directory is missing: /tmp/x");
+    }
+
+    #[test]
+    fn duplicate_email_serializes_exactly() {
+        let json = serde_json::to_value(AppError::DuplicateEmail("a@b.c is taken".into())).unwrap();
+        assert_eq!(json["kind"], "duplicateEmail");
+        assert_eq!(json["message"], "a@b.c is taken");
     }
 
     #[test]

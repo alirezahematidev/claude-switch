@@ -3,6 +3,7 @@ import {
   CircleCheckIcon,
   CircleDashedIcon,
   CircleHelpIcon,
+  CopyXIcon,
   ShieldAlertIcon,
   TriangleAlertIcon,
 } from "lucide-react";
@@ -64,6 +65,7 @@ const STATUS_ICON: Record<AuthStatus, React.ReactNode> = {
   unknown: <CircleHelpIcon />,
   failed: <CircleAlertIcon />,
   unsupported_isolation: <ShieldAlertIcon />,
+  duplicate: <CopyXIcon />,
 };
 
 export function AuthStatusBadge({ account }: { account: Account }) {

@@ -4,6 +4,8 @@ import type { Account } from "../src/bindings/Account";
 import type { SessionInfo } from "../src/bindings/SessionInfo";
 import {
   accountSubtitle,
+  authStatusInfo,
+  defaultAccount,
   OutputDecoder,
   sessionEnded,
   validateAccountName,
@@ -90,5 +92,38 @@ describe("sessions", () => {
     const rest = bytes.subarray(4).toString("base64");
     expect(decoder.push(first)).toBe("caf");
     expect(decoder.push(rest)).toBe("é ·");
+  });
+});
+
+describe("the default account", () => {
+  it("is an entry like the others", () => {
+    expect(
+      defaultAccount({
+        signedIn: true,
+        email: "me@home.example",
+        orgName: null,
+        authMethod: "claude.ai",
+        status: "Signed in",
+      }),
+    ).toMatchObject({
+      id: "default",
+      name: "Default (~/.claude)",
+      detail: "me@home.example",
+      signedIn: true,
+      status: "Signed in",
+    });
+    expect(defaultAccount(undefined)).toMatchObject({
+      detail: null,
+      signedIn: false,
+      status: "Status unknown",
+    });
+  });
+});
+
+describe("account statuses", () => {
+  it("have wording for a duplicate, and for one the extension does not know", () => {
+    expect(authStatusInfo("duplicate").label).toBe("Duplicate account");
+    expect(authStatusInfo("authenticated").label).toBe("Signed in");
+    expect(authStatusInfo("something_new")).toEqual(authStatusInfo("unknown"));
   });
 });

@@ -193,6 +193,7 @@ mod export_bindings {
         crate::editor_bridge::BridgeConversation::export_all(&cfg).unwrap();
         crate::editor_bridge::BridgeOpenConversation::export_all(&cfg).unwrap();
         crate::editor_bridge::BridgeHandOver::export_all(&cfg).unwrap();
+        crate::domain::RootAccount::export_all(&cfg).unwrap();
 
         // The VS Code extension drives the same core through its helper.
         let ext = ts_rs::Config::from_env().with_out_dir(

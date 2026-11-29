@@ -253,6 +253,14 @@ function StatusCallout({ account }: { account: Account }) {
           {account.authDetail ?? meta.description}
         </Alert>
       );
+    case "duplicate":
+      return (
+        <Alert tone="warning" title="This account is already added" action={signIn}>
+          {account.authDetail
+            ? `${account.authDetail}. Sign in with a different account, or remove this one.`
+            : meta.description}
+        </Alert>
+      );
     case "unknown":
       return (
         <Alert tone="info" title={meta.label}>

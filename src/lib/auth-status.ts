@@ -41,6 +41,12 @@ export const AUTH_STATUS_META: Record<AuthStatus, AuthStatusMeta> = {
     description:
       "Claude Code is signed in with a credential that may be shared by every profile, so this account is not isolated from the others.",
   },
+  duplicate: {
+    label: "Duplicate account",
+    tone: "warning",
+    description:
+      "This profile is signed in as a Claude account that another account already has, so it is not offered for switching. Sign in with a different account, or remove it.",
+  },
 };
 
 /** Human-readable name for `authMethod` values from `claude auth status`. */

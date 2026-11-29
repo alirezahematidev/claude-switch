@@ -77,6 +77,63 @@ describe("signIn", () => {
     expect(ui.errors).toEqual(["Work was not signed in: Claude Code reported: boom"]);
   });
 
+  it("shows a sign-in that ended with a duplicate email as an error", async () => {
+    const { proc, result } = start();
+    await settle();
+    proc.event(
+      "loginProgress",
+      progress({
+        phase: "failed",
+        awaitingCode: false,
+        message: "x@y.example is already added as “Work”. Sign in with a different account.",
+      }),
+    );
+    await expect(result).resolves.toBeUndefined();
+    expect(ui.errors).toEqual([
+      "Work was not signed in: x@y.example is already added as “Work”. Sign in with a different account.",
+    ]);
+    expect(ui.status).toEqual([]);
+  });
+
+  it("is not a success when the helper refuses a login Claude Code reported as successful", async () => {
+    // The helper's order for a duplicate: "Login successful." is seen, then
+    // the stored login is checked and refused; no `loginCompleted` follows.
+    const { proc, result, isFinished } = start();
+    await settle();
+    proc.event("loginProgress", progress({ phase: "succeeded", awaitingCode: false }));
+    await settle();
+    expect(isFinished()).toBe(false);
+    expect(ui.status).toEqual([]);
+    expect(ui.errors).toEqual([]);
+    proc.event(
+      "loginProgress",
+      progress({
+        phase: "failed",
+        awaitingCode: false,
+        message:
+          "me@home.example is already the default Claude Code account (~/.claude). Sign in with a different account.",
+      }),
+    );
+    await expect(result).resolves.toBeUndefined();
+    expect(ui.errors).toEqual([
+      "Work was not signed in: me@home.example is already the default Claude Code account (~/.claude). Sign in with a different account.",
+    ]);
+    expect(ui.status).toEqual([]);
+  });
+
+  it("does not count an account that came back as a duplicate as signed in", async () => {
+    const { proc, result } = start();
+    await settle();
+    proc.event("loginProgress", progress({ phase: "succeeded", awaitingCode: false }));
+    proc.event(
+      "loginCompleted",
+      account({ authStatus: "duplicate", authDetail: "x@y.example is already added as “Other”." }),
+    );
+    await expect(result).resolves.toBeUndefined();
+    expect(ui.errors).toEqual(["Work was not signed in: x@y.example is already added as “Other”."]);
+    expect(ui.status).toEqual([]);
+  });
+
   it("asks again when Claude Code refuses an incomplete code", async () => {
     const { proc } = start(progress());
     await settle();

@@ -559,12 +559,12 @@ fn close_editor_bridge(app: &AppHandle) {
 
 pub fn handle_run_event(app: &AppHandle, event: RunEvent) {
     match event {
-        RunEvent::ExitRequested { api, code, .. } => {
-            // `code` is set when we call `app.exit` ourselves.
-            if code.is_none() && !QUITTING.load(Ordering::SeqCst) {
-                api.prevent_exit();
-                request_quit(app);
-            }
+        // `code` is set when we call `app.exit` ourselves.
+        RunEvent::ExitRequested { api, code, .. }
+            if code.is_none() && !QUITTING.load(Ordering::SeqCst) =>
+        {
+            api.prevent_exit();
+            request_quit(app);
         }
         RunEvent::Exit => {
             close_editor_bridge(app);

@@ -22,6 +22,7 @@ const STATUSES = [
   "failed",
   "unknown",
   "unsupported_isolation",
+  "duplicate",
 ] as const;
 const COLORS = [
   "blue",
@@ -256,6 +257,12 @@ for (const size of SIZES) {
       await page.getByRole("button", { name: "More actions" }).click();
       await check(page, size.name, "account-menu");
       await page.keyboard.press("Escape");
+
+      // The account that repeats another account's email, with its callout.
+      await sidebar.getByRole("button", { name: /^Client account 6/ }).click();
+      await expect(page.getByRole("heading", { name: "Client account 6", level: 1 })).toBeVisible();
+      await expect(page.getByText("This account is already added")).toBeVisible();
+      await check(page, size.name, "account-duplicate");
 
       await sidebar
         .getByRole("button", { name: /^acme-international/ })
