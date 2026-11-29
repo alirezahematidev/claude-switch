@@ -1,6 +1,6 @@
 {
   "name": "claude-switch",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "private": true,
   "description": "Local-first macOS manager for multiple Claude Code accounts",
   "keywords": [
